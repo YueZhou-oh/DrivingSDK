@@ -1,0 +1,1144 @@
+diff --git a/evaluation/libero/npu_libero_client.sh b/evaluation/libero/npu_libero_client.sh
+new file mode 100755
+index 0000000..5b8009c
+--- /dev/null
++++ b/evaluation/libero/npu_libero_client.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++set -eo pipefail
++repo=/user/model/path/lingbot-va
++libero=/user/model/path/LIBERO
++export PYTHONPATH="$libero/.lingbot_client/python:$repo:$libero${PYTHONPATH:+:$PYTHONPATH}"
++export LIBERO_CONFIG_PATH="$libero/.lingbot_client"
++export LD_LIBRARY_PATH="$LIBERO_CONFIG_PATH/render/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
++export TORCH_DEVICE_BACKEND_AUTOLOAD=0 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
++
++START=0
++END=10
++
++python evaluation/libero/client.py \
++    --libero-benchmark libero_10 \
++    --port 29056 \
++    --test-num 50 \
++    --task-range $START $END \
++    --out-dir outputs/libero
+\ No newline at end of file
+diff --git a/evaluation/robotwin/launch_server_multigpus.sh b/evaluation/robotwin/launch_server_multigpus.sh
+index cf562f3..b661dcf 100644
+--- a/evaluation/robotwin/launch_server_multigpus.sh
++++ b/evaluation/robotwin/launch_server_multigpus.sh
+@@ -16,7 +16,7 @@ for i in {0..7}; do
+     LOG_FILE="${LOG_DIR}/server_${i}_${batch_time}.log"
+     echo "[Task ${j}] GPU: ${i} | PORT: ${CURRENT_PORT} | MASTER_PORT: ${CURRENT_MASTER_PORT} | Log: ${LOG_FILE}"
+ 
+-    CUDA_VISIBLE_DEVICES=$i  \
++    ASCEND_RT_VISIBLE_DEVICES=$i  \
+     nohup python -m torch.distributed.run \
+         --nproc_per_node 1 \
+         --master_port $CURRENT_MASTER_PORT \
+diff --git a/wan_va/configs/va_libero_cfg.py b/wan_va/configs/va_libero_cfg.py
+index b24bb86..1eb8778 100644
+--- a/wan_va/configs/va_libero_cfg.py
++++ b/wan_va/configs/va_libero_cfg.py
+@@ -7,7 +7,7 @@ va_libero_cfg = EasyDict(__name__='Config: VA libero')
+ va_libero_cfg.update(va_shared_cfg)
+ va_shared_cfg.infer_mode = 'server'
+ 
+-va_libero_cfg.wan22_pretrained_model_name_or_path = "/path/to/pretrained/model"
++va_libero_cfg.wan22_pretrained_model_name_or_path = "/path/to/weight/lingbot_va/libero_long/"
+ 
+ va_libero_cfg.attn_window = 30
+ va_libero_cfg.frame_chunk_size = 4
+diff --git a/wan_va/configs/va_libero_train_cfg.py b/wan_va/configs/va_libero_train_cfg.py
+index 0c143a8..846f968 100644
+--- a/wan_va/configs/va_libero_train_cfg.py
++++ b/wan_va/configs/va_libero_train_cfg.py
+@@ -6,9 +6,9 @@ import os
+ va_libero_train_cfg = EasyDict(__name__='Config: VA libero train')
+ va_libero_train_cfg.update(va_libero_cfg)
+ 
+-va_libero_train_cfg.dataset_path = '/path/to/your/dataset'
++va_libero_train_cfg.dataset_path = '/path/to/data/lingbot_va/libero_long'
+ va_libero_train_cfg.empty_emb_path = os.path.join(va_libero_train_cfg.dataset_path, 'empty_emb.pt')
+-va_libero_train_cfg.enable_wandb = True
++va_libero_train_cfg.enable_wandb = False
+ va_libero_train_cfg.load_worker = 16
+ va_libero_train_cfg.save_interval = 200
+ va_libero_train_cfg.gc_interval = 50
+diff --git a/wan_va/configs/va_robotwin_cfg.py b/wan_va/configs/va_robotwin_cfg.py
+index 5fa703f..15e549e 100644
+--- a/wan_va/configs/va_robotwin_cfg.py
++++ b/wan_va/configs/va_robotwin_cfg.py
+@@ -6,7 +6,7 @@ from .shared_config import va_shared_cfg
+ va_robotwin_cfg = EasyDict(__name__='Config: VA robotwin')
+ va_robotwin_cfg.update(va_shared_cfg)
+ 
+-va_robotwin_cfg.wan22_pretrained_model_name_or_path = "/path/to/pretrained/model"
++va_robotwin_cfg.wan22_pretrained_model_name_or_path = "/path/to/weight/lingbot_va/robotwin/"
+ 
+ va_robotwin_cfg.attn_window = 72
+ va_robotwin_cfg.frame_chunk_size = 2
+diff --git a/wan_va/configs/va_robotwin_train_cfg.py b/wan_va/configs/va_robotwin_train_cfg.py
+index a82c53d..694230c 100644
+--- a/wan_va/configs/va_robotwin_train_cfg.py
++++ b/wan_va/configs/va_robotwin_train_cfg.py
+@@ -6,9 +6,9 @@ import os
+ va_robotwin_train_cfg = EasyDict(__name__='Config: VA robotwin train')
+ va_robotwin_train_cfg.update(va_robotwin_cfg)
+ 
+-va_robotwin_train_cfg.dataset_path = '/path/to/your/dataset'
++va_robotwin_train_cfg.dataset_path = '/path/to/data/lingbot_va/robotwin/robotwin-clean-and-aug-lerobot'
+ va_robotwin_train_cfg.empty_emb_path = os.path.join(va_robotwin_train_cfg.dataset_path, 'empty_emb.pt')
+-va_robotwin_train_cfg.enable_wandb = True
++va_robotwin_train_cfg.enable_wandb = False
+ va_robotwin_train_cfg.load_worker = 16
+ va_robotwin_train_cfg.save_interval = 1000
+ va_robotwin_train_cfg.gc_interval = 50
+diff --git a/wan_va/dataset/bucketed_sampler.py b/wan_va/dataset/bucketed_sampler.py
+new file mode 100644
+index 0000000..bfd1784
+--- /dev/null
++++ b/wan_va/dataset/bucketed_sampler.py
+@@ -0,0 +1,63 @@
++"""数据分桶接口
++"""
++import torch
++
++
++class BucketedDistributedSampler(torch.utils.data.Sampler):
++    def __init__(self, lengths, num_replicas, rank, shuffle=True, seed=42,
++                 drop_remainder=True):
++        self.lengths = list(lengths)
++        self.num_replicas = int(num_replicas)
++        self.rank = int(rank)
++        self.shuffle = shuffle
++        self.seed = int(seed)
++        self.epoch = 0
++        n = len(self.lengths)
++        self.num_groups = n // self.num_replicas
++        if not drop_remainder:
++            self.num_groups = (n + self.num_replicas - 1) // self.num_replicas
++        self.num_samples = self.num_groups
++        # 长度排序（稳定），得到相邻长度排列
++        self._order = sorted(range(n), key=lambda i: self.lengths[i])
++        self._padding_order = []
++        if not drop_remainder and n % self.num_replicas:
++            tail_start = n - n % self.num_replicas
++            # Use the nearest complete group as the pool, excluding the tail itself.
++            candidates = self._order[max(0, tail_start - self.num_replicas):tail_start]
++            candidates = candidates or self._order
++            if self.shuffle:
++                generator = torch.Generator().manual_seed(self.seed)
++                permutation = torch.randperm(len(candidates), generator=generator).tolist()
++                candidates = [candidates[i] for i in permutation]
++            self._padding_order = candidates
++        self._groups = None
++        self._build()
++
++    def _build(self):
++        order = self._order
++        R = self.num_replicas
++        groups = [order[i * R:(i + 1) * R] for i in range(self.num_groups)]
++        if self._padding_order:
++            padding_count = R - len(groups[-1])
++            pool = self._padding_order
++            # Walk the shuffled pool across epochs before reusing any candidates.
++            start = self.epoch * padding_count
++            groups[-1].extend(pool[(start + i) % len(pool)] for i in range(padding_count))
++        if self.shuffle:
++            g = torch.Generator()
++            g.manual_seed(self.seed + self.epoch)
++            perm = torch.randperm(len(groups), generator=g).tolist()
++            groups = [groups[i] for i in perm]
++        self._groups = groups
++
++    def set_epoch(self, epoch):
++        self.epoch = int(epoch)
++        self._build()
++
++    def __iter__(self):
++        # 本 rank 在每个组里取自己那一份
++        for grp in self._groups:
++            yield grp[self.rank]
++
++    def __len__(self):
++        return self.num_samples
+diff --git a/wan_va/distributed/fsdp.py b/wan_va/distributed/fsdp.py
+index 44d1763..2003275 100644
+--- a/wan_va/distributed/fsdp.py
++++ b/wan_va/distributed/fsdp.py
+@@ -8,11 +8,16 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+     checkpoint_wrapper as ptd_checkpoint_wrapper,
+ )
+ 
+-def apply_ac(model):
+-    """Apply activation checkpointing to the model."""
++def apply_ac(model, *, skip_every_n: int = 0):
++    """Checkpoint all blocks except zero-based indices divisible by a positive skip_every_n."""
++    wrapped = 0
+     for layer_id, transformer_block in enumerate(model.blocks):
++        if skip_every_n > 0 and (layer_id % skip_every_n) == 0:
++            continue
+         transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
+         model.blocks[layer_id] = transformer_block
++        wrapped += 1
++    return wrapped
+ 
+ 
+ def shard_model(model,
+@@ -23,15 +28,19 @@ def shard_model(model,
+         reduce_dtype=reduce_dtype,
+         cast_forward_inputs=False,
+     )
+-    fsdp_config = {"mp_policy": mp_policy, "reshard_after_forward": True}
+-
+-    for block in model.blocks:
+-        fully_shard(block.attn1, **fsdp_config)
+-        fully_shard(block.attn2, **fsdp_config)
+-        fully_shard(block.ffn, **fsdp_config)
++    fsdp_config = {"mp_policy": mp_policy, "reshard_after_forward": False}
++    blocks = list(model.blocks)
++    for block in blocks:
+         fully_shard(block, **fsdp_config)
+-
+     fully_shard(model, **fsdp_config)
++
++    try:
++        for current, following in zip(blocks, blocks[1:]):
++            current.set_modules_to_forward_prefetch([following])
++            following.set_modules_to_backward_prefetch([current])
++    except Exception as error:
++        print(f"FSDP prefetch setup failed: {error}", flush=True)
++
+     return model
+ 
+ 
+diff --git a/wan_va/distributed/mx_adamw.py b/wan_va/distributed/mx_adamw.py
+new file mode 100644
+index 0000000..2e547c0
+--- /dev/null
++++ b/wan_va/distributed/mx_adamw.py
+@@ -0,0 +1,96 @@
++"""mx_driving.fused_adamw_custom 的 Optimizer 封装（FSDP2/DTensor 友好）。
++
++不走 DTensor 分片语义，而是在每个参数的分片本地张量上原地更新
++（p.to_local()），因此不触发 "npu::get_npu_format ... Meta tensors" 那类问题。
++"""
++import torch
++
++
++def _local(t):
++    """DTensor -> 本地分片；普通 Tensor 原样返回。"""
++    return t.to_local() if hasattr(t, "to_local") else t
++
++
++class MxFusedAdamW(torch.optim.Optimizer):
++    """用 mx_driving.fused_adamw_custom 做参数更新；状态为 bf16（与被测 torch 实现一致）。"""
++
++    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
++                 weight_decay=0.0, amsgrad=False):
++        if lr < 0.0:
++            raise ValueError(f"Invalid learning rate: {lr}")
++        defaults = dict(lr=lr, betas=betas, eps=eps,
++                        weight_decay=weight_decay, amsgrad=amsgrad)
++        super().__init__(params, defaults)
++        self._fn = None
++
++    def _op(self):
++        if self._fn is None:
++            import mx_driving
++            self._fn = mx_driving.fused_adamw_custom
++        return self._fn
++
++    @torch.no_grad()
++    def step(self, closure=None):
++        fn = self._op()
++        loss = None
++        if closure is not None:
++            with torch.enable_grad():
++                loss = closure()
++
++        for group in self.param_groups:
++            lr = group["lr"]
++            b1, b2 = group["betas"]
++            eps = group["eps"]
++            wd = group["weight_decay"]
++            amsgrad = group["amsgrad"]
++
++            for p in group["params"]:
++                if p.grad is None:
++                    continue
++                pl = _local(p)
++                gl = _local(p.grad)
++                # 该算子要求所有入参同 dtype；我们的梯度是 fp32（reduce_dtype=fp32）
++                if gl.dtype != pl.dtype:
++                    gl = gl.to(pl.dtype)
++                if not pl.is_contiguous():
++                    pl = pl.contiguous()
++                if not gl.is_contiguous():
++                    gl = gl.contiguous()
++
++                st = self.state[p]
++                if len(st) == 0:
++                    st["step"] = 0
++                    st["exp_avg"] = torch.zeros_like(pl)
++                    st["exp_avg_sq"] = torch.zeros_like(pl)
++                    st["max_exp_avg_sq"] = (torch.zeros_like(pl) if amsgrad
++                                            else torch.empty(0, device=pl.device, dtype=pl.dtype))
++                st["step"] += 1
++
++                fn(pl, gl, st["exp_avg"], st["exp_avg_sq"], st["max_exp_avg_sq"],
++                   lr, b1, b2, wd, eps, st["step"], amsgrad)
++        return loss
++
++def self_test():
++    """构造前的小自检：算子存在、bf16 可用、原地更新生效。返回 True 或抛异常。"""
++    import torch_npu  # noqa: F401
++    import mx_driving
++    fn = getattr(mx_driving, "fused_adamw_custom", None)
++    if fn is None:
++        raise RuntimeError("mx_driving.fused_adamw_custom 不存在")
++    dev = torch.npu.current_device()
++    # 注意：判据要足够敏感。bf16 在 1.0 附近的 ulp 约 3.9e-3，若用 lr=1e-3 的小更新会被舍入掉，
++    # 从而误判"参数未变化"。这里用 p=0、g=1、lr=0.1 -> 首步更新量 0.1，远超 bf16 分辨率。
++    p = torch.zeros((64,), dtype=torch.bfloat16, device=f"npu:{dev}")
++    g = torch.ones_like(p)
++    m = torch.zeros_like(p)
++    v = torch.zeros_like(p)
++    mx = torch.empty(0, device=p.device, dtype=p.dtype)
++    before = p.clone()
++    fn(p, g, m, v, mx, 0.1, 0.9, 0.999, 0.0, 1e-8, 1, False)
++    torch.npu.synchronize()
++    if torch.equal(before, p):
++        raise RuntimeError("算子调用后参数未变化（判据：应为 -0.1 左右的更新）")
++    upd = (p - before).abs().max().item()
++    if upd < 0.05 or upd > 0.3:
++        raise RuntimeError(f"算子更新量异常: {upd:.4f}（期望约 0.1）")
++    return True
+diff --git a/wan_va/distributed/util.py b/wan_va/distributed/util.py
+index 8ad7c29..b4798d8 100644
+--- a/wan_va/distributed/util.py
++++ b/wan_va/distributed/util.py
+@@ -12,7 +12,7 @@ def _configure_model(model, shard_fn, param_dtype, device, eval_mode=True):
+     if dist.is_initialized():
+         dist.barrier()
+ 
+-    if dist.is_initialized():
++    if dist.is_initialized() and shard_fn is not None:
+         model = shard_fn(model)
+     else:
+         model.to(param_dtype)
+diff --git a/wan_va/modules/model.py b/wan_va/modules/model.py
+index 25b45e5..5ade8cd 100644
+--- a/wan_va/modules/model.py
++++ b/wan_va/modules/model.py
+@@ -2,9 +2,13 @@
+ import math
+ from copy import deepcopy
+ 
++import os
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++import math
++import torch_npu
++
+ from diffusers.configuration_utils import ConfigMixin, register_to_config
+ from diffusers.models.attention import FeedForward
+ from diffusers.models.embeddings import (
+@@ -28,8 +32,12 @@ from functools import partial
+ 
+ try:
+     from flash_attn_interface import flash_attn_func
+-except:
+-    from flash_attn import flash_attn_func
++except Exception:
++    try:
++        from flash_attn import flash_attn_func
++    except Exception:
++        # NPU: flash-attn 是 CUDA-only；attn_mode='torch' 时不会被调用
++        flash_attn_func = None
+ 
+ __all__ = ['WanTransformer3DModel']
+ 
+@@ -39,6 +47,30 @@ def custom_sdpa(q, k, v):
+                                          v.transpose(1, 2))
+     return out.transpose(1, 2)
+ 
++
++def custom_fa_npu(q, k, v):
++    """FA算子输入/输出都是 BSND [B, S, N, D]，全程不产生 transpose。
++    """
++    # 入图（ACLGraph）需要 gen_mask_parallel=False + sync=True；
++    # 但 sync=True 会强制同步、拖慢 eager，所以默认关闭，仅在测图模式时用
++    _g = _GRAPH_ENABLED or os.environ.get("LINGBOT_FA_GRAPH_SYNC", "0") == "1"
++    out = torch_npu.npu_fusion_attention(
++        q,
++        k,
++        v,
++        q.shape[2],                      # BSND 下 head 数在 dim=2
++        "BSND",
++        atten_mask=None,
++        scale=1.0 / math.sqrt(q.shape[-1]),
++        keep_prob=1.0,
++        sparse_mode=0,
++        gen_mask_parallel=not _g,
++        sync=_g,
++    )[0]
++    return out
++
++_GRAPH_ENABLED = os.environ.get("LINGBOT_GRAPH", "0") == "1"
++
+ class FlexAttnFunc(nn.Module):
+     flex_attn: ClassVar[Callable] = torch.compile(
+         flex_attention, dynamic=True, 
+@@ -46,6 +78,9 @@ class FlexAttnFunc(nn.Module):
+     compiled_create_block_mask: ClassVar[Callable] = torch.compile(create_block_mask)
+     attention_mask: ClassVar[BlockMask] = None
+     cross_attention_mask: ClassVar[BlockMask] = None
++    # [NPU] 稠密 mask（True=参与），由 init_mask 的 NPU 分支填充
++    npu_attn_mask: ClassVar = None
++    npu_cross_mask: ClassVar = None
+ 
+     def __init__(
+         self, 
+@@ -61,34 +96,24 @@ class FlexAttnFunc(nn.Module):
+         value: torch.Tensor,
+         dtype=torch.bfloat16,
+     ) -> torch.Tensor:
+-        q_varlen = rearrange(query[0], "s n d -> 1 n s d")
+-        k_varlen = rearrange(key[0], "s n d -> 1 n s d")
+-        v_varlen = rearrange(value[0], "s n d -> 1 n s d")
+-
+         half_dtypes = (torch.float16, torch.bfloat16)
+         assert dtype in half_dtypes
+         def half(x):
+             return x if x.dtype in half_dtypes else x.to(dtype)
+-        
+-        q_varlen = half(q_varlen)
+-        k_varlen = half(k_varlen)
+-        v_varlen = half(v_varlen)
+-        q_varlen = q_varlen.to(v_varlen.dtype)
+-        k_varlen = k_varlen.to(v_varlen.dtype)
+-
+-        block_mask = FlexAttnFunc.cross_attention_mask if self.is_cross else FlexAttnFunc.attention_mask
+-
+-        x_out = FlexAttnFunc.flex_attn(q_varlen, k_varlen, v_varlen, block_mask=block_mask, kernel_options = {
+-                                                    "BLOCK_M": 64,
+-                                                    "BLOCK_N": 64,
+-                                                    "BLOCK_M1": 32,
+-                                                    "BLOCK_N1": 64,
+-                                                    "BLOCK_M2": 64,
+-                                                    "BLOCK_N2": 32,
+-                                                })
+-
+-        x_out = rearrange(x_out, "b n s d -> b s n d")
+-        return x_out
++        dense = FlexAttnFunc.npu_cross_mask if self.is_cross else FlexAttnFunc.npu_attn_mask
++        q_b = half(query[0]).unsqueeze(0).to(half(value[0]).dtype)
++        k_b = half(key[0]).unsqueeze(0).to(half(value[0]).dtype)
++        v_b = half(value[0]).unsqueeze(0)
++        x_out = torch_npu.npu_fusion_attention(
++            q_b, k_b, v_b,
++            q_b.shape[2],                      # BSND 下 head 数在 dim=2
++            "BSND",
++            atten_mask=(~dense),
++            scale=1.0 / math.sqrt(q_b.shape[-1]),
++            keep_prob=1.0,
++            sparse_mode=0,
++        )[0]
++        return x_out                            # 已是 [B, S, N, D]
+ 
+     @staticmethod
+     @torch.no_grad()
+@@ -127,6 +152,21 @@ class FlexAttnFunc(nn.Module):
+         frame_ids = F.pad(frame_ids, (0, padded_length), value=-1)
+         noise_ids = F.pad(noise_ids, (0, padded_length), value=-1)
+ 
++        if str(device).startswith("npu"):
++            # [NPU] 直接物化 (S,S) 稠密 bool mask，跳过 create_block_mask / torch.compile
++            _seq = seq_ids.long().to(device); _frm = frame_ids.long().to(device); _noi = noise_ids.long().to(device)
++            _S = int(len(_seq))
++            _bh = torch.zeros((), device=device, dtype=torch.int64)
++            _idx = torch.arange(_S, device=device)
++            FlexAttnFunc.npu_attn_mask = FlexAttnFunc._get_mask_mod(_seq, _frm, _noi, window_size)(_bh, _bh, _idx[:, None], _idx[None, :])
++            _text = torch.arange(B, device=device)[:, None].expand(-1, 512).flatten()
++            _qi = torch.arange(_S, device=device)
++            _ki = torch.arange(len(_text), device=device)
++            FlexAttnFunc.npu_cross_mask = FlexAttnFunc._get_cross_mask_mod(_seq, _text)(_bh, _bh, _qi[:, None], _ki[None, :])
++            FlexAttnFunc.attention_mask = None
++            FlexAttnFunc.cross_attention_mask = None
++            return
++
+         mask_mod = FlexAttnFunc._get_mask_mod(seq_ids.long().to(device), frame_ids.long().to(device), noise_ids.long().to(device), window_size)
+         block_mask = FlexAttnFunc.compiled_create_block_mask(
+                 mask_mod, 1, 1, len(seq_ids), len(seq_ids), device=device, _compile=True
+@@ -286,6 +326,41 @@ class WanRotaryPosEmbed(nn.Module):
+         return freqs_cis
+ 
+ 
++def _as_range(idx):
++    """若 idx 是连续递增的 1-D 张量，返回 slice（省一次 gather/index_put）；
++    否则返回 None。会做一次 host 同步（每条 cache 每 phase 仅一次）。"""
++    try:
++        lst = idx.tolist()
++    except Exception:
++        return None
++    if not lst:
++        return None
++    if lst[-1] - lst[0] == len(lst) - 1:
++        return slice(lst[0], lst[-1] + 1)
++    return None
++
++
++class _NpuRMSNorm(torch.nn.Module):
++    """torch.nn.RMSNorm 的 NPU 融合实现（实测与 torch.nn.RMSNorm bit-identical）。"""
++
++    def __init__(self, normalized_shape, eps=1e-6, elementwise_affine=True, **kw):
++        super().__init__()
++        if isinstance(normalized_shape, int):
++            normalized_shape = (normalized_shape, )
++        self.normalized_shape = tuple(normalized_shape)
++        self.eps = eps
++        self.elementwise_affine = elementwise_affine
++        if elementwise_affine:
++            self.weight = torch.nn.Parameter(torch.ones(*self.normalized_shape))
++
++    def forward(self, x):
++        if self.elementwise_affine:
++            w = self.weight
++        else:
++            w = torch.ones(*self.normalized_shape, device=x.device, dtype=x.dtype)
++        return torch_npu.npu_rms_norm(x, w, self.eps)[0]
++
++
+ class WanAttention(torch.nn.Module):
+ 
+     def __init__(
+@@ -305,6 +380,8 @@ class WanAttention(torch.nn.Module):
+             self.attn_op = flash_attn_func
+         elif attn_mode == 'flex':
+             self.attn_op = FlexAttnFunc(cross_attention_dim_head is not None)
++        elif attn_mode == 'npu_fa':
++            self.attn_op = custom_fa_npu
+         else:
+             raise ValueError(
+                 f"Unsupported attention mode: {attn_mode}, only support torch and flashattn"
+@@ -322,13 +399,14 @@ class WanAttention(torch.nn.Module):
+             torch.nn.Linear(self.inner_dim, dim, bias=True),
+             torch.nn.Dropout(dropout),
+         ])
+-        self.norm_q = torch.nn.RMSNorm(dim_head * heads,
++        self.norm_q = _NpuRMSNorm(dim_head * heads,
+                                        eps=eps,
+                                        elementwise_affine=True)
+-        self.norm_k = torch.nn.RMSNorm(dim_head * heads,
++        self.norm_k = _NpuRMSNorm(dim_head * heads,
+                                        eps=eps,
+                                        elementwise_affine=True)
+         self.attn_caches = {} if cross_attention_dim_head is None else None
++        self._idx_memo = {}
+ 
+     def clear_pred_cache(self, cache_name):
+         if self.attn_caches is None:
+@@ -336,16 +414,19 @@ class WanAttention(torch.nn.Module):
+         cache = self.attn_caches[cache_name]
+         is_pred = cache['is_pred']
+         cache['mask'][is_pred] = False
++        self._idx_memo.pop(cache_name, None)
+ 
+     def clear_cache(self, cache_name):
+         if self.attn_caches is None:
+             return
++        self._idx_memo.pop(cache_name, None)
+         self.attn_caches[cache_name] = None
+ 
+     def init_kv_cache(self, cache_name, total_tolen, num_head, head_dim,
+                       device, dtype, batch_size):
+         if self.attn_caches is None:
+             return
++        self._idx_memo.pop(cache_name, None)
+         self.attn_caches[cache_name] = {
+             'k':
+             torch.empty([batch_size, total_tolen, num_head, head_dim],
+@@ -433,30 +514,60 @@ class WanAttention(torch.nn.Module):
+ 
+             def apply_rotary_emb(x, freqs):
+                 x_out = torch.view_as_complex(
+-                    x.to(torch.float64).reshape(x.shape[0], x.shape[1],
+-                                                x.shape[2], -1, 2))
++                    x.float().reshape(x.shape[0], x.shape[1], x.shape[2], -1,
++                                      2))
+                 x_out = torch.view_as_real(x_out * freqs).flatten(3)
+                 return x_out.to(x.dtype)
++
+             query = apply_rotary_emb(query, rotary_emb)
+             key = apply_rotary_emb(key, rotary_emb)
+         slots = None
++        _dirtied = False 
+         if kv_cache is not None and kv_cache['k'] is not None:
+-            slots = self.update_cache(cache_name,
+-                                      key,
+-                                      value,
+-                                      is_pred=(update_cache == 1))
+             key_pool = self.attn_caches[cache_name]['k']
+             value_pool = self.attn_caches[cache_name]['v']
+-            mask = self.attn_caches[cache_name]['mask']
+-            valid = mask.nonzero(as_tuple=False).squeeze(-1)
+-            key = key_pool[:, valid]
+-            value = value_pool[:, valid]
++            if update_cache in (1, 2):
++                # Commit predictions and observations using their current token count.
++                slots = self.update_cache(cache_name,
++                                          key,
++                                          value,
++                                          is_pred=(update_cache == 1))
++                self._idx_memo.pop(cache_name, None)
++                valid = self.attn_caches[cache_name]['mask'].nonzero(
++                    as_tuple=False).squeeze(-1)
++            else:
++                memo = self._idx_memo.get(cache_name)
++                if memo is not None and memo[0].numel() == key.shape[1]:
++                    # [batch2] 同一 phase 内账本不变：复用 slots/valid，只写本次的 k/v
++                    slots, valid, slot_rng = memo
++                    if slot_rng is not None:
++                        key_pool[:, slot_rng] = key
++                        value_pool[:, slot_rng] = value
++                    else:
++                        key_pool[:, slots] = key
++                        value_pool[:, slots] = value
++                else:
++                    # phase 内第一次借槽（可能触发一次驱逐）：正常走一遍并记住账本
++                    slots = self.update_cache(cache_name,
++                                              key,
++                                              value,
++                                              is_pred=False)
++                    valid = self.attn_caches[cache_name]['mask'].nonzero(
++                        as_tuple=False).squeeze(-1)
++                    self._idx_memo[cache_name] = (slots, valid, _as_range(slots))
++                    _dirtied = True
++            _rng = _as_range(valid)
++            if _rng is not None:
++                key = key_pool[:, _rng]
++                value = value_pool[:, _rng]
++            else:
++                key = key_pool[:, valid]
++                value = value_pool[:, valid]
+ 
+         hidden_states = self.attn_op(query, key, value)
+ 
+-        if update_cache == 0:
+-            if kv_cache is not None and kv_cache['k'] is not None:
+-                self.restore_cache(cache_name, slots)
++        if update_cache == 0 and _dirtied:
++            self.restore_cache(cache_name, slots)
+ 
+         hidden_states = hidden_states.flatten(2, 3)
+         hidden_states = hidden_states.type_as(query)
+@@ -531,17 +642,17 @@ class WanTransformerBlock(nn.Module):
+         c_scale_msa = c_scale_msa.squeeze(1)
+         c_gate_msa = c_gate_msa.squeeze(1)
+         # 1. Self-attention
+-        norm_hidden_states = (self.norm1(hidden_states.float()) *
+-                              (1. + scale_msa) +
+-                              shift_msa).type_as(hidden_states)
++        norm_hidden_states = torch.addcmul(
++            shift_msa, self.norm1(hidden_states.float()),
++            1. + scale_msa).type_as(hidden_states)
+         attn_output = self.attn1(norm_hidden_states,
+                                  norm_hidden_states,
+                                  norm_hidden_states,
+                                  rotary_emb,
+                                  update_cache=update_cache,
+                                  cache_name=cache_name)
+-        hidden_states = (hidden_states.float() +
+-                         attn_output * gate_msa).type_as(hidden_states)
++        hidden_states = torch.addcmul(
++            hidden_states.float(), attn_output, gate_msa).type_as(hidden_states)
+ 
+         # 2. Cross-attention
+         norm_hidden_states = self.norm2(
+@@ -552,17 +663,18 @@ class WanTransformerBlock(nn.Module):
+                                  None,
+                                  update_cache=0,
+                                  cache_name=cache_name)
+-        hidden_states = hidden_states + attn_output
++        # [opt] 原地累加残差，省一个 (B,S,C) 缓冲
++        hidden_states = hidden_states.add_(attn_output)
+ 
+         # 3. Feed-forward
+-        norm_hidden_states = (self.norm3(hidden_states.float()) *
+-                              (1. + c_scale_msa) +
+-                              c_shift_msa).type_as(hidden_states)
++        norm_hidden_states = torch.addcmul(
++            c_shift_msa, self.norm3(hidden_states.float()),
++            1. + c_scale_msa).type_as(hidden_states)
+ 
+         ff_output = self.ffn(norm_hidden_states)
+ 
+-        hidden_states = (hidden_states.float() +
+-                         ff_output.float() * c_gate_msa).type_as(hidden_states)
++        hidden_states = torch.addcmul(
++            hidden_states.float(), ff_output, c_gate_msa).type_as(hidden_states)
+         return hidden_states
+ 
+ 
+@@ -699,6 +811,72 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
+         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
+         return temb, timestep_proj
+ 
++    def _run_blocks(self, h, enc, tproj, rope, update_cache, cache_name):
++        for block in self.blocks:
++            h = block(h,
++                      enc,
++                      tproj,
++                      rope,
++                      update_cache=update_cache,
++                      cache_name=cache_name)
++        return h
++
++    def _run_blocks_graph(self, h, enc, tproj, rope, update_cache, cache_name):
++        """按 (shape, phase) 捕获/重放。update_cache 非 0 时状态会变 -> 走 eager 并失效缓存。"""
++        if not _GRAPH_ENABLED:
++            return self._run_blocks(h, enc, tproj, rope, update_cache, cache_name)
++        gcache = getattr(self, "_graph_cache", None)
++        if gcache is None:
++            gcache = self._graph_cache = {}
++            self._graph_phase = 0
++        if update_cache:
++            # 提交步：状态改变 -> 换 phase 键（不销毁旧图，避免 allocator 断言）
++            self._graph_phase += 1
++            self._graph_warm_phase = -1     # 新 phase 需要重新预热
++            return self._run_blocks(h, enc, tproj, rope, update_cache, cache_name)
++        if getattr(self, "_graph_warm_phase", -1) != self._graph_phase:
++            # phase 内第一步：此时 attention 首次借槽会触发 nonzero（不可入图），先 eager 预热
++            out = self._run_blocks(h, enc, tproj, rope, update_cache, cache_name)
++            self._graph_warm_phase = self._graph_phase
++            return out
++        key = (tuple(h.shape), tuple(enc.shape), str(rope.dtype), self._graph_phase)
++        ent = gcache.get(key)
++        if ent is None:
++            bufs = {
++                'h': h.clone(),
++                'enc': enc.clone(),
++                't': tproj.clone(),
++                'r': rope.clone(),
++            }
++            _mode = os.environ.get("LINGBOT_GRAPH_ERRMODE", "")
++            g = torch.npu.NPUGraph()
++            if _mode:
++                _ctx = torch.npu.graph(g, capture_error_mode=_mode)
++            else:
++                _ctx = torch.npu.graph(g)
++            st = torch.npu.Stream()
++            with torch.npu.stream(st):
++                torch.npu.synchronize()
++                # 先在同一个侧流上跑一遍（预热：懒初始化/首次下发都在这里完成）
++                _ = self._run_blocks(bufs['h'], bufs['enc'], bufs['t'],
++                                     bufs['r'], update_cache, cache_name)
++                torch.npu.synchronize()
++                with _ctx:
++                    out = self._run_blocks(bufs['h'], bufs['enc'], bufs['t'],
++                                           bufs['r'], update_cache, cache_name)
++            torch.npu.synchronize()
++            gcache[key] = (g, bufs, out)
++            # 捕获期输出无效（全零），必须 replay 一次才有真实结果
++            g.replay()
++            return out.clone()
++        g, bufs, out = ent
++        bufs['h'].copy_(h)
++        bufs['enc'].copy_(enc)
++        bufs['t'].copy_(tproj)
++        bufs['r'].copy_(rope)
++        g.replay()
++        return out.clone()
++
+     def forward_train(self, input_dict):
+         input_dict['latent_dict']['noisy_latents'] = input_dict['latent_dict']['noisy_latents'].to(torch.bfloat16)
+         input_dict['latent_dict']['latent'] = input_dict['latent_dict']['latent'].to(torch.bfloat16)
+@@ -857,13 +1035,12 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
+             latent_time_steps, dtype=latent_hidden_states.dtype)
+         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
+ 
+-        for block in self.blocks:
+-            latent_hidden_states = block(latent_hidden_states,
+-                                         text_hidden_states,
+-                                         timestep_proj,
+-                                         rotary_emb,
+-                                         update_cache=update_cache,
+-                                         cache_name=cache_name)
++        latent_hidden_states = self._run_blocks_graph(latent_hidden_states,
++                                                      text_hidden_states,
++                                                      timestep_proj,
++                                                      rotary_emb,
++                                                      update_cache,
++                                                      cache_name)
+         temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
+         shift, scale = rearrange(temb_scale_shift_table,
+                                  'b l n c -> b n l c').chunk(2, dim=1)
+@@ -882,22 +1059,3 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
+                                              n=math.prod(self.patch_size))  #
+ 
+         return latent_hidden_states
+-
+-
+-if __name__ == '__main__':
+-    model = WanTransformer3DModel(patch_size=[1, 2, 2],
+-                                  num_attention_heads=24,
+-                                  attention_head_dim=128,
+-                                  in_channels=48,
+-                                  out_channels=48,
+-                                  action_dim=30,
+-                                  text_dim=4096,
+-                                  freq_dim=256,
+-                                  ffn_dim=14336,
+-                                  num_layers=30,
+-                                  cross_attn_norm=True,
+-                                  eps=1e-6,
+-                                  rope_max_seq_len=1024,
+-                                  pos_embed_seq_len=None,
+-                                  attn_mode="torch")
+-    print(model)
+diff --git a/wan_va/train.py b/wan_va/train.py
+index ea3a7d5..1412cec 100644
+--- a/wan_va/train.py
++++ b/wan_va/train.py
+@@ -9,6 +9,18 @@ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader, DistributedSampler
++
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
++
++# 兼容官方数据集
++try:
++    import datasets.features.features as _dff
++    from datasets.features import Sequence as _Seq
++    _dff._FEATURE_TYPES.setdefault("List", _Seq)
++except Exception:
++    pass
++
+ from tqdm import tqdm
+ from torch.distributed.checkpoint.state_dict import (
+     get_model_state_dict,
+@@ -46,6 +58,27 @@ from utils import (
+ from dataset import MultiLatentLeRobotDataset
+ import gc
+ 
++# 默认后训练配置；默认打开数据分桶，重计算跳过10个，开20层的重计算；adamw优化器默认走mx_driving
++_LEN_BUCKET = os.environ.get("LINGBOT_LEN_BUCKET", "1") == "1"
++ac_skip_every_n = int(os.environ.get("LINGBOT_AC_SKIP_EVERY_N", "3"))
++_fused = os.environ.get("LINGBOT_FUSED_ADAMW", "mx").strip().lower()
++
++def _sample_lengths(ds):
++    """用数据集 meta 的 (end_frame - start_frame) 作为序列长度代理。
++
++    与 model 里记录的 N_len 正相关（前者是帧数，后者是 token 数）。
++    """
++    n = len(ds)
++    lens = [0] * n
++    ids = getattr(ds, "item_id_to_dataset_id")
++    acc = getattr(ds, "acc_dset_num")
++    for idx in range(n):
++        did = ids[idx]
++        local = idx - acc[did]
++        m = ds._datasets[did].new_metas[local]
++        lens[idx] = int(m["end_frame"]) - int(m["start_frame"])
++    return lens
++
+ 
+ class Trainer:
+     def __init__(self, config):
+@@ -88,8 +121,11 @@ class Trainer:
+             attn_mode="flex"
+         )
+ 
+-        logger.info("Setting up activation checkpointing ...")
+-        apply_ac(self.transformer)
++        checkpointed_blocks = apply_ac(self.transformer, skip_every_n=ac_skip_every_n)
++        logger.info(
++            "Activation checkpointing: %d/%d blocks (skip_every_n=%d)",
++            checkpointed_blocks, len(self.transformer.blocks), ac_skip_every_n,
++        )
+ 
+         logger.info("Setting up FSDP...")
+         shard_fn = shard_model
+@@ -104,15 +140,25 @@ class Trainer:
+         self.transformer.requires_grad_(True)
+ 
+         # Optimizer
+-        self.optimizer = torch.optim.AdamW(
+-            [p for p in self.transformer.parameters() if p.requires_grad],
+-            lr=config.learning_rate,
+-            betas=(config.beta1, config.beta2),
+-            eps=1e-8,
+-            weight_decay=config.weight_decay,
+-            fused=True,
+-            foreach=False,
+-        )
++        _opt_params = [p for p in self.transformer.parameters() if p.requires_grad]
++        _opt_kwargs = dict(lr=config.learning_rate, betas=(config.beta1, config.beta2),
++                           eps=1e-8, weight_decay=config.weight_decay)
++        if _fused == "mx":
++            try:
++                from distributed.mx_adamw import MxFusedAdamW, self_test as _mx_selftest
++                _mx_selftest()
++                self.optimizer = MxFusedAdamW(_opt_params, **_opt_kwargs)
++                logger.info("[opt] optimizer = mx_driving fused_adamw_custom (MxFusedAdamW)")
++            except Exception as _e:
++                logger.info(f"[opt] mx 优化器不可用，回退 torch AdamW: {_e}")
++                self.optimizer = torch.optim.AdamW(_opt_params, fused=True, foreach=False, **_opt_kwargs)
++        elif _fused == "npu":
++            import torch_npu as _tn
++            self.optimizer = _tn.optim.NpuFusedAdamW(_opt_params, **_opt_kwargs)
++            logger.info("[opt] optimizer = torch_npu.optim.NpuFusedAdamW")
++        else:
++            self.optimizer = torch.optim.AdamW(_opt_params, fused=True, foreach=False, **_opt_kwargs)
++            logger.info("[opt] optimizer = torch.optim.AdamW(fused=True)")
+ 
+         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, 
+             lr_lambda=lambda step: warmup_constant_lambda(step, warmup_steps=config.warmup_steps))
+@@ -120,19 +166,31 @@ class Trainer:
+         # Setup dataloaders
+         logger.info("Setting up datasets...")
+         train_dataset = MultiLatentLeRobotDataset(config=config)
+-        train_sampler = DistributedSampler(
+-            train_dataset,
+-            num_replicas=config.world_size,
+-            rank=config.rank,
+-            shuffle=True,
+-            seed=42
+-        ) if config.world_size > 1 else None
++        if _LEN_BUCKET and config.world_size > 1:
++            # [opt] 长度分桶：同微步 8 个 rank 取长度相邻样本，减少同步点等待
++            from dataset.bucketed_sampler import BucketedDistributedSampler
++            _lens = _sample_lengths(train_dataset)
++            train_sampler = BucketedDistributedSampler(
++                _lens, num_replicas=config.world_size, rank=config.rank,
++                shuffle=True, seed=42, drop_remainder=False)
++        else:
++            train_sampler = DistributedSampler(
++                train_dataset,
++                num_replicas=config.world_size,
++                rank=config.rank,
++                shuffle=True,
++                seed=42
++            ) if config.world_size > 1 else None
++        num_workers = config.load_worker
+         self.train_loader = DataLoader(
+             train_dataset,
+             batch_size=config.batch_size,
+-            shuffle=(train_sampler is None), 
+-            num_workers=config.load_worker,
++            shuffle=(train_sampler is None),
++            num_workers=num_workers,
+             sampler=train_sampler,
++            pin_memory=True,
++            persistent_workers=num_workers > 0,
++            prefetch_factor=4 if num_workers > 0 else None,
+         )
+ 
+         self.train_scheduler_latent = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
+@@ -203,9 +261,10 @@ class Trainer:
+             cond_timesteps = torch.zeros_like(timesteps)
+ 
+         if action_mask is not None:
+-            noisy_latents *= action_mask.float()
+-            targets *= action_mask.float()
+-            latent *= action_mask.float()
++            _am_f = action_mask.float() 
++            noisy_latents *= _am_f
++            targets *= _am_f
++            latent *= _am_f
+ 
+         return dict(
+             timesteps=timesteps[None].repeat(B, 1),
+@@ -300,11 +359,7 @@ class Trainer:
+         input_dict = self._prepare_input_dict(batch)
+         
+         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
+-        
+-        if not should_sync:
+-            self.transformer.set_requires_gradient_sync(False)
+-        else:
+-            self.transformer.set_requires_gradient_sync(True)
++        self.transformer.set_requires_gradient_sync(should_sync)
+ 
+         output = self.transformer(input_dict, train_mode=True)
+         latent_loss, action_loss = self.compute_loss(input_dict, output)
+@@ -320,7 +375,6 @@ class Trainer:
+             self.optimizer.step()
+             self.lr_scheduler.step()
+             self.optimizer.zero_grad()
+-            
+             losses['total_norm'] = total_norm
+             losses['should_log'] = True
+         else:
+@@ -421,11 +475,14 @@ class Trainer:
+ 
+     def train(self):
+         """Main training loop - train by steps instead of epochs."""
+-        logger.info(f"Starting training for {self.config.num_steps} steps...")
++        max_steps = int(os.environ.get("MAX_STEPS", "0"))
++        step_limit = min(self.config.num_steps, max_steps) if max_steps > 0 else self.config.num_steps
++        if self.config.rank == 0:
++            logger.info("Training until step %d", step_limit)
+         self.transformer.train()
+ 
+         progress_bar = tqdm(
+-            total=self.config.num_steps,
++            total=step_limit,
+             desc="Training",
+             disable=(self.config.rank != 0),
+             leave=True,
+@@ -438,10 +495,9 @@ class Trainer:
+         accumulated_action_losses = []
+         step_in_accumulation = 0
+ 
+-        while self.step < self.config.num_steps:
++        while self.step < step_limit:
+             # Get next batch (handles epoch reset automatically)
+             batch = self._get_next_batch()
+-            
+             losses = self._train_step(batch, step_in_accumulation)
+             
+             # Accumulate losses for logging
+@@ -454,10 +510,15 @@ class Trainer:
+                 lr = self.lr_scheduler.get_last_lr()[0]
+ 
+                 # Average accumulated losses
+-                latent_loss_show = dist_mean(torch.stack(accumulated_latent_losses).sum()).detach().cpu().item()
+-                action_loss_show = dist_mean(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
+-                max_latent_loss_show = dist_max(torch.stack(accumulated_latent_losses).sum()).detach().cpu().item()
+-                max_action_loss_show = dist_max(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
++                _lat_sum = torch.stack(accumulated_latent_losses).sum()
++                _act_sum = torch.stack(accumulated_action_losses).sum()
++                _sum2 = torch.stack([_lat_sum, _act_sum])
++                _mean2 = dist_mean(_sum2).detach().cpu()
++                _max2 = dist_max(_sum2).detach().cpu()
++                latent_loss_show = _mean2[0].item()
++                action_loss_show = _mean2[1].item()
++                max_latent_loss_show = _max2[0].item()
++                max_action_loss_show = _max2[1].item()
+ 
+                 # Clear accumulated losses
+                 accumulated_latent_losses = []
+@@ -465,19 +526,21 @@ class Trainer:
+                 step_in_accumulation = 0
+ 
+                 torch.cuda.synchronize()
+-                if self.step % self.config.gc_interval == 0:
++                _gc_iv = int(os.environ.get("LINGBOT_GC_INTERVAL", "0")) or self.config.gc_interval
++                if self.step % _gc_iv == 0:
+                     torch.cuda.empty_cache()
+                     gc.collect()
+ 
+                 if self.config.rank == 0:
+                     total_norm = losses['total_norm']
++                    _gn = float(total_norm)
+                     progress_bar.n += 1
+                     progress_bar.set_postfix({
+                         'latent_loss': f'{latent_loss_show:.4f}',
+                         'action_loss': f'{action_loss_show:.4f}',
+                         'step': self.step,
+-                        'grad_norm': f'{total_norm.item():.2f}',
+-                        'lr': f'{lr:.2e}'
++                        'grad_norm': f'{_gn:.2f}',
++                        'lr': f'{lr:.2e}',
+                     })
+                     if self.config.enable_wandb:
+                         self.wandb.log({
+@@ -485,7 +548,7 @@ class Trainer:
+                             'loss_metrics/global_avg_action_loss': action_loss_show,
+                             'loss_metrics/global_max_video_loss': max_latent_loss_show,
+                             'loss_metrics/global_max_action_loss': max_action_loss_show,
+-                            'grad_norm': total_norm.item(),
++                            'grad_norm': _gn,
+                             'lr': lr,
+                         }, step=self.step)
+                 
+@@ -496,9 +559,6 @@ class Trainer:
+                         logger.info(f"Starting save model at step {self.step}")
+                     self.save_checkpoint()
+ 
+-            if dist.is_initialized():
+-                dist.barrier()
+-
+         progress_bar.close()
+         logger.info("Training completed!")
+ 
+@@ -519,6 +579,10 @@ def run(args):
+ 
+     if args.save_root is not None:
+         config.save_root = args.save_root
++    if getattr(args, "resume_from", None):
++        config.resume_from = args.resume_from
++        if rank == 0:
++            logger.info(f"[opt] resume_from = {config.resume_from}")
+ 
+     if rank == 0:
+         logger.info(f"Using config: {args.config_name}")
+@@ -543,6 +607,12 @@ def main():
+         default=None,
+         help="Root directory for saving checkpoints",
+     )
++    parser.add_argument(
++        "--resume-from",
++        type=str,
++        default=None,
++        help="Resume transformer weights from this checkpoint dir (must contain transformer/)",
++    )
+ 
+     args = parser.parse_args()
+     run(args)
+diff --git a/wan_va/wan_va_server.py b/wan_va/wan_va_server.py
+index 4c95ace..b1c25b3 100644
+--- a/wan_va/wan_va_server.py
++++ b/wan_va/wan_va_server.py
+@@ -37,6 +37,16 @@ from utils import (
+     save_async,
+ )
+ 
++try:
++    import torch_npu
++except ModuleNotFoundError as exc:
++    if exc.name != "torch_npu":
++        raise
++    torch_npu = None
++else:
++    from torch_npu.contrib import transfer_to_npu  # noqa: F401
++
++_HAS_NPU_ATTN = hasattr(torch_npu, "npu_fusion_attention")
+ 
+ class VA_Server:
+ 
+@@ -82,15 +92,19 @@ class VA_Server:
+                          'transformer'),
+             torch_dtype=self.dtype,
+             torch_device=self.device,
+-            attn_mode="torch"
++            attn_mode=("npu_fa" if _HAS_NPU_ATTN else "torch")
+         )
+-        shard_fn = shard_model
+-        self.transformer = _configure_model(model=self.transformer,
+-                                            shard_fn=shard_fn,
+-                                            param_dtype=self.dtype,
+-                                            device=self.device,
+-                                            eval_mode=True,
+-                                            )
++        # skip FSDP reshard for single-card inference 
++        if job_config.world_size > 1:
++            self.transformer = _configure_model(
++                model=self.transformer,
++                shard_fn=shard_model,
++                param_dtype=self.dtype,
++                device=self.device,
++                eval_mode=True,
++            )
++        else:
++            self.transformer.eval().requires_grad_(False)
+ 
+         self.env_type = job_config.env_type
+         self.streaming_vae_half = None

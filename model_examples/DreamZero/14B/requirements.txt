@@ -1,0 +1,35 @@
+# CPU framework wheels; TorchNPU is preinstalled with the Ascend environment.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0+cpu
+torchvision==0.26.0+cpu
+torchaudio==2.11.0+cpu
+
+# Build tools.
+setuptools<81
+ninja
+wheel
+
+# Shared dependency versions for the model and CANN Python tools.
+numpy==1.26.4
+pandas~=2.2
+protobuf<6
+opentelemetry-api==1.33.1
+opentelemetry-sdk==1.33.1
+opentelemetry-exporter-otlp-proto-http==1.33.1
+opentelemetry-exporter-otlp-proto-grpc==1.33.1
+opentelemetry-exporter-prometheus==0.54b1
+wandb==0.19.11
+tensorboard==2.20.0
+google-api-core==2.25.2
+proto-plus==1.26.1
+
+# Additional dependencies for the CANN Python tools.
+decorator
+openpyxl
+msguard
+tzdata
+argparse
+plotly
+
+# Run pip from the patched DreamZero source directory.
+-e .

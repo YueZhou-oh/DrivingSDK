@@ -1,0 +1,327 @@
+diff --git a/src/lerobot/configs/train.py b/src/lerobot/configs/train.py
+index 2f3a65d..8c20f39 100644
+--- a/src/lerobot/configs/train.py
++++ b/src/lerobot/configs/train.py
+@@ -51,7 +51,7 @@ class TrainPipelineConfig(HubMixin):
+     # AND for the evaluation environments.
+     seed: int | None = 1000
+     # Number of workers for the dataloader.
+-    num_workers: int = 4
++    num_workers: int = 12
+     batch_size: int = 8
+     steps: int = 100_000
+     eval_freq: int = 20_000
+diff --git a/src/lerobot/optim/fused_adamw.py b/src/lerobot/optim/fused_adamw.py
+new file mode 100644
+index 0000000..1a2b3c4
+--- /dev/null
++++ b/src/lerobot/optim/fused_adamw.py
+@@ -0,0 +1,121 @@
++from __future__ import annotations
++
++import os
++
++import torch
++
++try:  # mx_driving ships the CANN fused AdamW kernel; it is optional.
++    import mx_driving
++
++    _HAS_FUSED_KERNEL = hasattr(mx_driving, "fused_adamw_custom")
++except Exception:  # pragma: no cover - environment without the custom ops
++    mx_driving = None
++    _HAS_FUSED_KERNEL = False
++
++_EMPTY_BY_DTYPE: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
++
++
++def _empty_like_dtype(param: torch.Tensor) -> torch.Tensor:
++    """Zero-length placeholder for the unused amsgrad buffer of the kernel."""
++    key = (param.dtype, param.device)
++    buf = _EMPTY_BY_DTYPE.get(key)
++    if buf is None:
++        buf = torch.zeros(0, dtype=param.dtype, device=param.device)
++        _EMPTY_BY_DTYPE[key] = buf
++    return buf
++
++
++class FusedAdamW(torch.optim.Optimizer):
++    """AdamW whose step is a single fused NPU kernel per parameter."""
++
++    def __init__(
++        self,
++        params,
++        lr: float = 1e-3,
++        betas: tuple[float, float] = (0.9, 0.999),
++        eps: float = 1e-8,
++        weight_decay: float = 1e-2,
++        amsgrad: bool = False,
++        *,
++        maximize: bool = False,
++    ):
++        if lr < 0.0:
++            raise ValueError(f"Invalid learning rate: {lr}")
++        if eps < 0.0:
++            raise ValueError(f"Invalid epsilon value: {eps}")
++        if not 0.0 <= betas[0] < 1.0:
++            raise ValueError(f"Invalid beta parameter at index 0: {betas[0]}")
++        if not 0.0 <= betas[1] < 1.0:
++            raise ValueError(f"Invalid beta parameter at index 1: {betas[1]}")
++        if weight_decay < 0.0:
++            raise ValueError(f"Invalid weight_decay value: {weight_decay}")
++        defaults = dict(
++            lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, amsgrad=amsgrad, maximize=maximize
++        )
++        super().__init__(params, defaults)
++
++    def __setstate__(self, state):
++        super().__setstate__(state)
++        for group in self.param_groups:
++            group.setdefault("amsgrad", False)
++            group.setdefault("maximize", False)
++            group.setdefault("step", 0)
++
++    @torch.no_grad()
++    def step(self, closure=None):
++        loss = None
++        if closure is not None:
++            with torch.enable_grad():
++                loss = closure()
++
++        for group in self.param_groups:
++            if group["maximize"]:
++                raise NotImplementedError("FusedAdamW does not support maximize=True")
++            # per-group step keeps bias correction correct across checkpoint resumes
++            group["step"] = int(group.get("step", 0)) + 1
++            step = group["step"]
++            beta1, beta2 = group["betas"]
++            lr = group["lr"]
++            weight_decay = group["weight_decay"]
++            eps = group["eps"]
++            amsgrad = group["amsgrad"]
++
++            for param in group["params"]:
++                if param.grad is None:
++                    continue
++                grad = param.grad
++                if grad.is_sparse:
++                    raise RuntimeError("FusedAdamW does not support sparse gradients")
++
++                state = self.state[param]
++                if len(state) == 0:
++                    state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
++                    state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
++                    if amsgrad:
++                        state["max_exp_avg_sq"] = torch.zeros_like(
++                            param, memory_format=torch.preserve_format
++                        )
++
++                mx_driving.fused_adamw_custom(
++                    param,
++                    grad,
++                    state["exp_avg"],
++                    state["exp_avg_sq"],
++                    state["max_exp_avg_sq"] if amsgrad else _empty_like_dtype(param),
++                    lr,
++                    beta1,
++                    beta2,
++                    weight_decay,
++                    eps,
++                    step,
++                    amsgrad,
++                )
++        return loss
++
++
++def build_adamw(params, **kwargs) -> torch.optim.Optimizer:
++    """Return the fused optimizer when the kernel is available, else torch's AdamW."""
++    enabled = os.environ.get("PI05_FUSED_ADAMW", "1") != "0"
++    if _HAS_FUSED_KERNEL and enabled:
++        return FusedAdamW(params, **kwargs)
++    return torch.optim.AdamW(params, **kwargs)
+diff --git a/src/lerobot/optim/optimizers.py b/src/lerobot/optim/optimizers.py
+index f2bd0df..9968ca3 100644
+--- a/src/lerobot/optim/optimizers.py
++++ b/src/lerobot/optim/optimizers.py
+@@ -85,7 +85,8 @@ class AdamWConfig(OptimizerConfig):
+     def build(self, params: dict) -> torch.optim.Optimizer:
+         kwargs = asdict(self)
+         kwargs.pop("grad_clip_norm")
+-        return torch.optim.AdamW(params, **kwargs)
++        from lerobot.optim.fused_adamw import build_adamw
++        return build_adamw(params, **kwargs)
+ 
+ 
+ @OptimizerConfig.register_subclass("sgd")
+diff --git a/src/lerobot/policies/act/modeling_act.py b/src/lerobot/policies/act/modeling_act.py
+index b7cbcd0..6591cd9 100644
+--- a/src/lerobot/policies/act/modeling_act.py
++++ b/src/lerobot/policies/act/modeling_act.py
+@@ -551,8 +551,7 @@ class ACTEncoderLayer(nn.Module):
+         if self.pre_norm:
+             x = self.norm1(x)
+         q = k = x if pos_embed is None else x + pos_embed
+-        x = self.self_attn(q, k, value=x, key_padding_mask=key_padding_mask)
+-        x = x[0]  # note: [0] to select just the output, not the attention weights
++        x = self.self_attn(q, k, value=x, key_padding_mask=key_padding_mask, need_weights=False)[0]
+         x = skip + self.dropout1(x)
+         if self.pre_norm:
+             skip = x
+@@ -635,7 +634,7 @@ class ACTDecoderLayer(nn.Module):
+         if self.pre_norm:
+             x = self.norm1(x)
+         q = k = self.maybe_add_pos_embed(x, decoder_pos_embed)
+-        x = self.self_attn(q, k, value=x)[0]  # select just the output, not the attention weights
++        x = self.self_attn(q, k, value=x, need_weights=False)[0]
+         x = skip + self.dropout1(x)
+         if self.pre_norm:
+             skip = x
+@@ -647,6 +646,7 @@ class ACTDecoderLayer(nn.Module):
+             query=self.maybe_add_pos_embed(x, decoder_pos_embed),
+             key=self.maybe_add_pos_embed(encoder_out, encoder_pos_embed),
+             value=encoder_out,
++            need_weights=False
+         )[0]  # select just the output, not the attention weights
+         x = skip + self.dropout2(x)
+         if self.pre_norm:
+diff --git a/src/lerobot/policies/pi05/modeling_pi05.py b/src/lerobot/policies/pi05/modeling_pi05.py
+index 93ca5fa..35e2e78 100644
+--- a/src/lerobot/policies/pi05/modeling_pi05.py
++++ b/src/lerobot/policies/pi05/modeling_pi05.py
+@@ -1161,3 +1161,9 @@ class PI05Policy(PreTrainedPolicy):
+         }
+ 
+         return loss, loss_dict
++
++
++# Ascend NPU fused kernels: npu_rms_norm / npu_rotary_mul / npu_fusion_attention
++from .npu_fast import apply_pi05_npu_fast as _apply_pi05_npu_fast
++
++_apply_pi05_npu_fast()
+diff --git a/src/lerobot/policies/pi05/npu_fast.py b/src/lerobot/policies/pi05/npu_fast.py
+new file mode 100644
+index 0000000..71ade78
+--- /dev/null
++++ b/src/lerobot/policies/pi05/npu_fast.py
+@@ -0,0 +1,93 @@
++"""Ascend NPU fused kernels for the Pi-0.5 (Gemma) training path.
++
++Patches ``GemmaRMSNorm.forward``, ``apply_rotary_pos_emb`` and
++``eager_attention_forward`` onto ``npu_rms_norm`` / ``npu_rotary_mul`` /
++``npu_fusion_attention``; called at import time from ``modeling_pi05``.
++"""
++
++from __future__ import annotations
++
++import torch
++import torch_npu
++
++
++def _unit_gamma(norm_module, x):
++    """Cached float32 unit gamma: the AdaRMS variant has no learnable weight."""
++    ones = getattr(norm_module, "_npu_fast_ones", None)
++    if ones is None or ones.numel() != norm_module.dim or ones.device != x.device:
++        ones = torch.ones(norm_module.dim, dtype=torch.float32, device=x.device)
++        norm_module._npu_fast_ones = ones
++    return ones
++
++
++def _fused_rmsnorm_forward(self, x, cond=None):
++    """``GemmaRMSNorm.forward`` on top of ``npu_rms_norm``.
++
++    The kernel accepts a float32 gamma next to bf16 activations and normalises in
++    float32, which is what the reference does as well.
++    """
++    if cond is None or self.dense is None:
++        y, _ = torch_npu.npu_rms_norm(x, 1.0 + self.weight.float(), self.eps)
++        return y, None
++
++    # AdaRMS: the kernel only normalises, the fp32 modulation is applied afterwards
++    modulation = self.dense(cond)
++    if x.dim() == 3:
++        modulation = modulation.unsqueeze(1)
++    scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
++    x32 = x.float()
++    y, _ = torch_npu.npu_rms_norm(x32, _unit_gamma(self, x32), self.eps)
++    y = torch.addcmul(shift, y, 1.0 + scale).to(x.dtype)
++    return y, gate.to(x.dtype)
++
++
++def _fused_apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
++    """``npu_rotary_mul`` version of HF's ``apply_rotary_pos_emb``."""
++    # the kernel needs the cos/sin head axis present; they already arrive in q's dtype
++    cos = cos.unsqueeze(1 if unsqueeze_dim == 1 else 2)
++    sin = sin.unsqueeze(1 if unsqueeze_dim == 1 else 2)
++    q_embed = torch_npu.npu_rotary_mul(q, cos, sin, rotary_mode="half")
++    k_embed = torch_npu.npu_rotary_mul(k, cos, sin, rotary_mode="half")
++    return q_embed, k_embed
++
++
++def _fused_eager_attention_forward(
++    module,
++    query,
++    key,
++    value,
++    attention_mask,
++    scaling=None,
++    dropout=0.0,
++    **kwargs,
++):
++    """``eager_attention_forward`` backed by ``npu_fusion_attention``."""
++    fa_kwargs = {}
++    if attention_mask is not None:
++        # pi05's additive mask (0 = keep) -> the BOOL mask the kernel expects (True = masked)
++        fa_kwargs["atten_mask"] = attention_mask != 0
++
++    out = torch_npu.npu_fusion_attention(
++        query,
++        key,
++        value,
++        query.shape[1],
++        input_layout="BNSD",
++        scale=scaling if scaling is not None else module.scaling,
++        keep_prob=1.0 - dropout,
++        **fa_kwargs,
++    )
++    if isinstance(out, (tuple, list)):
++        out = out[0]
++    return out.transpose(1, 2).contiguous(), None
++
++
++def apply_pi05_npu_fast() -> None:
++    """Patch the three Gemma entry points; called from ``modeling_pi05``."""
++    from transformers.models.gemma import modeling_gemma
++
++    modeling_gemma.GemmaRMSNorm.forward = _fused_rmsnorm_forward
++    modeling_gemma.apply_rotary_pos_emb = _fused_apply_rotary_pos_emb
++    modeling_gemma.eager_attention_forward = _fused_eager_attention_forward
++    print("[pi05_npu_fast] enabled: npu_rms_norm / npu_rotary_mul / npu_fusion_attention",
++          flush=True)
+diff --git a/src/lerobot/scripts/lerobot_train.py b/src/lerobot/scripts/lerobot_train.py
+index 84eb81a..b746354 100644
+--- a/src/lerobot/scripts/lerobot_train.py
++++ b/src/lerobot/scripts/lerobot_train.py
+@@ -20,6 +20,8 @@ from pprint import pformat
+ from typing import Any
+ 
+ import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
+ from accelerate import Accelerator
+ from termcolor import colored
+ from torch.optim import Optimizer
+@@ -280,12 +282,13 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
+     dataloader = torch.utils.data.DataLoader(
+         dataset,
+         num_workers=cfg.num_workers,
++        persistent_workers=True,
+         batch_size=cfg.batch_size,
+         shuffle=shuffle and not cfg.dataset.streaming,
+         sampler=sampler,
+-        pin_memory=device.type == "cuda",
++        pin_memory=True,
+         drop_last=False,
+-        prefetch_factor=2 if cfg.num_workers > 0 else None,
++        prefetch_factor=4 if cfg.num_workers > 0 else None,
+     )
+ 
+     # Prepare everything with accelerator

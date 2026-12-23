@@ -1,0 +1,11 @@
+--- a/deepspeed/runtime/zero/stage_1_and_2.py
++++ b/deepspeed/runtime/zero/stage_1_and_2.py
+@@ -1709,7 +1709,7 @@
+                     continue
+                 if is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
+                     all_norms.append(
+-                        torch.linalg.vector_norm(g.data.double().detach(),
++                        torch.linalg.vector_norm(g.data.float().detach(),
+                                                  ord=norm_type).to(get_accelerator().current_device_name()))
+             if len(all_norms) > 0:
+                 total_norm = torch.stack(all_norms).square().sum().float()

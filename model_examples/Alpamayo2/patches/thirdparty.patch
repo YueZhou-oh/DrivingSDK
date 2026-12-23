@@ -1,0 +1,47 @@
+diff --git a/deepspeed/runtime/comm/coalesced_collectives.py b/deepspeed/runtime/comm/coalesced_collectives.py
+index 2fadce5..9111e13 100644
+--- a/deepspeed/runtime/comm/coalesced_collectives.py
++++ b/deepspeed/runtime/comm/coalesced_collectives.py
+@@ -8,6 +8,7 @@ bandwidth utilization
+ """
+
+ import math
++import os
+ from typing import List, Any
+ import torch
+ from torch import Tensor
+@@ -198,7 +199,33 @@ def reduce_scatter_coalesced(
+
+         tensor_partition_flat_buffer = instrument_w_nvtx(torch.cat)(tensor_partitions_lst_with_padding)
+
+-    tensor_partition_flat_buffer.div_(world_sz)  # pre-divide
++    # Keep pre-scaling before ReduceScatter; only the arithmetic changes.
++    # Use the actual ReduceScatter group size on all Ascend NPU models.
++    use_bf16_mul = (
++        os.environ.get("DS_NPU_PREDIV_USE_MUL", "0") == "1"
++        and tensor_partition_flat_buffer.device.type == "npu"
++        and tensor_partition_flat_buffer.dtype == torch.bfloat16
++    )
++    predivide_scale = 1.0 / world_sz
++    chunk_elems = int(os.environ.get("DS_NPU_PREDIV_CHUNK_ELEMS", "0"))
++    numel = tensor_partition_flat_buffer.numel()
++    if (
++        chunk_elems > 0
++        and tensor_partition_flat_buffer.device.type == "npu"
++        and tensor_partition_flat_buffer.dtype == torch.bfloat16
++        and numel > chunk_elems
++    ):
++        for offset in range(0, numel, chunk_elems):
++            length = min(chunk_elems, numel - offset)
++            part = tensor_partition_flat_buffer.narrow(0, offset, length)
++            if use_bf16_mul:
++                part.mul_(predivide_scale)
++            else:
++                part.div_(world_sz)
++    elif use_bf16_mul:
++        tensor_partition_flat_buffer.mul_(predivide_scale)
++    else:
++        tensor_partition_flat_buffer.div_(world_sz)  # pre-divide
+     tensor_partition_buffer_for_each_rank: List[Tensor] = torch.chunk(tensor_partition_flat_buffer, world_sz)
+
+     # batched reduce-scatter call

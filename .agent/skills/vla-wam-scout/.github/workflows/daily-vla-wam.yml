@@ -1,0 +1,59 @@
+name: VLA/WAM 每日情报采集
+
+on:
+  # schedule:
+  #   # 每日北京时间 12:00（UTC 4:00），与 daily-arxiv-vla 网站同节奏
+  #   - cron: '0 4 * * *'
+  workflow_dispatch: {}   # 支持手动触发
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "vla-wam-scout"
+  cancel-in-progress: false
+
+jobs:
+  scout:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: 安装依赖
+        run: |
+          pip install -r src/requirements.txt
+
+      - name: 运行每日采集与总结
+        run: |
+          python src/run_daily.py
+        env:
+          # LLM 总结：默认 ModelScope 公网 OpenAI 兼容接口（GitHub runner 可访问）
+          # ⚠️ 灵枢(computing.huawei.com)无公网 DNS，runner 无法解析；如需灵枢需其公网网关
+          LLM_API_KEY: ${{ secrets.MODELSCOPE_ACCESS_TOKEN }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api-inference.modelscope.cn/v1/' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-ai/DeepSeek-V4.1-Flash' }}
+          LLM_FALLBACK_MODELS: ${{ vars.LLM_FALLBACK_MODELS || 'ZhipuAI/GLM-5.3-Flash,moonshotai/Kimi-K3' }}
+          # 公网端点用系统证书即可；若用灵枢公网网关再设置 CA_CERT_FILE
+          CA_CERT_FILE: ''
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOKBACK_DAYS: ${{ vars.LOOKBACK_DAYS || '2' }}
+
+      - name: 提交报告（可选：仓库 Variables 设 COMMIT_REPORTS=true 才开启）
+        if: vars.COMMIT_REPORTS == 'true'
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add -f src/reports/daily-vla-wam-*.md src/reports/latest.md src/reports/repos.md src/reports/state.json
+          if git diff --staged --quiet; then
+            echo "没有新的报告需要提交"
+          else
+            CURRENT_DATE=$(date '+%Y-%m-%d')
+            git commit -m "每日VLA/WAM情报更新 - $CURRENT_DATE [skip ci]"
+            git push
+          fi

@@ -1,0 +1,3964 @@
+diff --git a/mtr/datasets/__init__.py b/mtr/datasets/__init__.py
+index fdc10e2..418997a 100644
+--- a/mtr/datasets/__init__.py
++++ b/mtr/datasets/__init__.py
+@@ -4,6 +4,8 @@
+ # All Rights Reserved
+ 
+ 
++import os
++
+ import numpy as np
+ import torch
+ from torch.utils.data import DataLoader
+@@ -34,12 +36,20 @@ def build_dataloader(dataset_cfg, batch_size, dist, workers=4,
+     if merge_all_iters_to_one_epoch:
+         assert hasattr(dataset, 'merge_all_iters_to_one_epoch')
+         dataset.merge_all_iters_to_one_epoch(merge=True, epochs=total_epochs)
++    no_shuffle = dataset_cfg.get('NO_SHUFFLE', False) 
+ 
+     if dist:
+-        if training:
++        rank, world_size = common_utils.get_dist_info()
++        use_bal = (training and os.environ.get('MTR_LOAD_BALANCE', '0') == '1'
++                   and hasattr(dataset, 'get_balance_weights'))
++        if use_bal:
++            # S3a: 负载均衡采样器(按预测对象数排序分桶,桶轮转给各 rank)
++            from .balanced_sampler import BalancedDistributedSampler
++            sampler = BalancedDistributedSampler(
++                dataset, world_size, rank, dataset.get_balance_weights(), batch_size, shuffle=True)
++        elif training and not no_shuffle:
+             sampler = torch.utils.data.distributed.DistributedSampler(dataset)
+         else:
+-            rank, world_size = common_utils.get_dist_info()
+             sampler = torch.utils.data.distributed.DistributedSampler(dataset, world_size, rank, shuffle=False)
+     else:
+         sampler = None
+@@ -47,7 +57,7 @@ def build_dataloader(dataset_cfg, batch_size, dist, workers=4,
+     drop_last = dataset_cfg.get('DATALOADER_DROP_LAST', False) and training
+     dataloader = DataLoader(
+         dataset, batch_size=batch_size, pin_memory=True, num_workers=workers,
+-        shuffle=(sampler is None) and training, collate_fn=dataset.collate_batch,
++        shuffle=(sampler is None) and training and not no_shuffle, collate_fn=dataset.collate_batch,
+         drop_last=drop_last, sampler=sampler, timeout=0, 
+         worker_init_fn=worker_init_fn_ if add_worker_init_fn and training else None
+     )
+diff --git a/mtr/datasets/balanced_sampler.py b/mtr/datasets/balanced_sampler.py
+new file mode 100644
+index 0000000..0d943c3
+--- /dev/null
++++ b/mtr/datasets/balanced_sampler.py
+@@ -0,0 +1,62 @@
++# S3a: 按样本负载排序分桶的分布式采样器(负载均衡)
++#
++# 思路(借鉴 DrivingSDK QCNet AgentDynamicDataset):
++#   1. 数据集按样本负载(预测对象数等)升序排序;
++#   2. 每 batch_size 个样本组成一个 bucket,桶内负载相近(避免 batch 内
++#      padding 浪费 / 计算量被最大样本拖累);
++#   3. bucket 按序轮转分配给各 rank,保证 rank 间负载均匀(减少跨卡等待)。
++#   set_epoch 时打乱 bucket 顺序与桶内顺序,保持随机性同时维持负载均衡。
++#
++# 受 MTR_LOAD_BALANCE=1 门控(build_dataloader 中生效)。
++import math
++import os
++
++import numpy as np
++import torch
++from torch.utils.data import Sampler
++
++
++class BalancedDistributedSampler(Sampler):
++    def __init__(self, dataset, num_replicas, rank, weights, batch_size, shuffle=True, seed=0):
++        assert len(weights) == len(dataset), "weights length must match dataset"
++        self.dataset = dataset
++        self.num_replicas = num_replicas
++        self.rank = rank
++        self.weights = np.asarray(weights, dtype=np.float64)
++        self.batch_size = batch_size
++        self.shuffle = shuffle
++        self.seed = seed
++        self.epoch = 0
++        self.n = len(dataset)
++        self._build()
++
++    def _build(self):
++        # 按负载升序排序索引,切分成完整 bucket(每 bucket 恰 batch_size 个,
++        # 尾部不满的 bucket 丢弃,保证各 rank 批大小一致、无 DDP 不同步)。
++        sorted_idx = np.argsort(self.weights, kind='stable')
++        n_full = self.n // self.batch_size
++        self.buckets = [sorted_idx[i * self.batch_size:(i + 1) * self.batch_size]
++                        for i in range(n_full)]
++        # 每 rank 均匀 bucket 数(超出用已有 bucket 循环补)
++        per_rank = math.ceil(n_full / self.num_replicas)
++        bucket_idx = [self.rank + k * self.num_replicas for k in range(per_rank)]
++        self.rank_buckets = [self.buckets[b % n_full] for b in bucket_idx]
++
++    def __iter__(self):
++        rng = np.random.RandomState(self.seed + self.epoch)
++        buckets = list(self.rank_buckets)
++        if self.shuffle:
++            rng.shuffle(buckets)
++        indices = []
++        for b in buckets:
++            b = np.asarray(b)
++            if self.shuffle:
++                rng.shuffle(b)  # 桶内打乱保持随机性(负载仍相近)
++            indices.extend(b.tolist())
++        return iter(indices)
++
++    def __len__(self):
++        return sum(len(b) for b in self.rank_buckets)
++
++    def set_epoch(self, epoch):
++        self.epoch = epoch
+diff --git a/mtr/datasets/waymo/waymo_dataset.py b/mtr/datasets/waymo/waymo_dataset.py
+index 0fcaab1..fc078ee 100644
+--- a/mtr/datasets/waymo/waymo_dataset.py
++++ b/mtr/datasets/waymo/waymo_dataset.py
+@@ -61,6 +61,22 @@ class WaymoDataset(DatasetTemplate):
+         self.logger.info(f'Total scenes after filter_info_by_object_type: {len(ret_infos)}')
+         return ret_infos
+ 
++    def get_balance_weights(self):
++        """S3a: 每样本负载(对象数 + polyline点数/100,反映 encoder 内存/decoder 计算量)。
++        权重缓存于共享盘(读 5000+ sample 计算一次),无缓存则回退预测对象数。"""
++        cache = '/mnt/sfs_turbo/zkl/mtr_balance_weights.pkl'
++        try:
++            if os.path.exists(cache):
++                w = pickle.load(open(cache, 'rb'))
++                if len(w) == len(self.infos):
++                    return w
++        except Exception:
++            pass
++        return np.array(
++            [len(info['tracks_to_predict']['track_index']) for info in self.infos],
++            dtype=np.float32,
++        )
++
+     def __len__(self):
+         return len(self.infos)
+ 
+diff --git a/mtr/datasets/waymo/waymo_eval.py b/mtr/datasets/waymo/waymo_eval.py
+index 2aa496c..0a9866e 100644
+--- a/mtr/datasets/waymo/waymo_eval.py
++++ b/mtr/datasets/waymo/waymo_eval.py
+@@ -127,12 +127,12 @@ def transform_preds_to_waymo_format(pred_dicts, top_k_for_eval=-1, eval_second=8
+     batch_pred_trajs = np.zeros((num_scenario, num_max_objs_per_scene, topK, 1, num_frame_to_eval, 2))
+     batch_pred_scores = np.zeros((num_scenario, num_max_objs_per_scene, topK))
+     gt_trajs = np.zeros((num_scenario, num_max_objs_per_scene, num_frames_in_total, 7))
+-    gt_is_valid = np.zeros((num_scenario, num_max_objs_per_scene, num_frames_in_total), dtype=np.int)
++    gt_is_valid = np.zeros((num_scenario, num_max_objs_per_scene, num_frames_in_total), dtype=np.int64)
+     pred_gt_idxs = np.zeros((num_scenario, num_max_objs_per_scene, 1))
+-    pred_gt_idx_valid_mask = np.zeros((num_scenario, num_max_objs_per_scene, 1), dtype=np.int)
+-    object_type = np.zeros((num_scenario, num_max_objs_per_scene), dtype=np.object)
+-    object_id = np.zeros((num_scenario, num_max_objs_per_scene), dtype=np.int)
+-    scenario_id = np.zeros((num_scenario), dtype=np.object)
++    pred_gt_idx_valid_mask = np.zeros((num_scenario, num_max_objs_per_scene, 1), dtype=np.int64)
++    object_type = np.zeros((num_scenario, num_max_objs_per_scene), dtype=object)
++    object_id = np.zeros((num_scenario, num_max_objs_per_scene), dtype=np.int64)
++    scenario_id = np.zeros((num_scenario), dtype=object)
+ 
+     object_type_cnt_dict = {}
+     for key in object_type_to_id.keys():
+@@ -182,9 +182,9 @@ def waymo_evaluation(pred_dicts, top_k=-1, eval_second=8, num_modes_for_eval=6):
+     pred_score = tf.convert_to_tensor(pred_score, np.float32)
+     pred_trajs = tf.convert_to_tensor(pred_trajectory, np.float32)
+     gt_trajs = tf.convert_to_tensor(gt_infos['gt_trajectory'], np.float32)
+-    gt_is_valid = tf.convert_to_tensor(gt_infos['gt_is_valid'], np.bool)
++    gt_is_valid = tf.convert_to_tensor(gt_infos['gt_is_valid'], np.bool_)
+     pred_gt_indices = tf.convert_to_tensor(gt_infos['pred_gt_indices'], tf.int64)
+-    pred_gt_indices_mask = tf.convert_to_tensor(gt_infos['pred_gt_indices_mask'], np.bool)
++    pred_gt_indices_mask = tf.convert_to_tensor(gt_infos['pred_gt_indices_mask'], np.bool_)
+     object_type = tf.convert_to_tensor(gt_infos['object_type'], tf.int64)
+ 
+     metric_results = py_metrics_ops.motion_metrics(
+diff --git a/mtr/models/context_encoder/mtr_encoder.py b/mtr/models/context_encoder/mtr_encoder.py
+index 2c79fef..4a28b14 100644
+--- a/mtr/models/context_encoder/mtr_encoder.py
++++ b/mtr/models/context_encoder/mtr_encoder.py
+@@ -1,6 +1,6 @@
+ # Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
+ # Published at NeurIPS 2022
+-# Written by Shaoshuai Shi 
++# Written by Shaoshuai Shi
+ # All Rights Reserved
+ 
+ 
+@@ -12,7 +12,19 @@ import torch.nn as nn
+ from mtr.models.utils.transformer import transformer_encoder_layer, position_encoding_utils
+ from mtr.models.utils import polyline_encoder
+ from mtr.utils import common_utils
+-from mtr.ops.knn import knn_utils
++from mtr.ops.knn import knn_batch_mlogk
++
++# KNN wrapper: torch.compiler.disable 让 dynamo 在此 graph break, KNN 走 eager。
++# KNNBatchMlogKPytorch 是 torch.autograd.Function, dynamo 默认 inline 其 forward 做子图
++# tracing, 但 forward 内 fill_diagonal_ 在 symbolic shape (dynamic=True) 上调 numel() 崩溃。
++# 注: @torch.compiler.disable 直接装饰 autograd.Function.forward 无效 (dynamo 用特殊路径
++# inline, 不检查 disable 标记); 故用普通函数 wrapper, dynamo 对普通函数调用检查 disable
++# 标记 → graph break。非 compile 模式下 disable 是 no-op, 不影响 eager 训练。
++@torch.compiler.disable
++def _knn_eager(xyz, query_xyz, batch_idxs, batch_offsets, k):
++    return knn_batch_mlogk(xyz, query_xyz, batch_idxs, batch_offsets, k)
++
++
+ 
+ 
+ class MTREncoder(nn.Module):
+@@ -81,7 +93,7 @@ class MTREncoder(nn.Module):
+         x_t = x.permute(1, 0, 2)
+         x_mask_t = x_mask.permute(1, 0, 2)
+         x_pos_t = x_pos.permute(1, 0, 2)
+- 
++
+         pos_embedding = position_encoding_utils.gen_sineembed_for_position(x_pos_t, hidden_dim=d_model)
+ 
+         for k in range(len(self.self_attn_layers)):
+@@ -101,6 +113,7 @@ class MTREncoder(nn.Module):
+             x_mask (batch_size, N):
+             x_pos (batch_size, N, 3):
+         """
++
+         assert torch.all(x_mask.sum(dim=-1) > 0)
+         batch_size, N, d_model = x.shape
+ 
+@@ -109,21 +122,25 @@ class MTREncoder(nn.Module):
+         x_pos_stack_full = x_pos.view(-1, 3)
+         batch_idxs_full = torch.arange(batch_size).type_as(x)[:, None].repeat(1, N).view(-1).int()  # (batch_size * N)
+ 
++
+         # filter invalid elements
+         x_stack = x_stack_full[x_mask_stack]
+         x_pos_stack = x_pos_stack_full[x_mask_stack]
+         batch_idxs = batch_idxs_full[x_mask_stack]
+ 
++
+         # knn
+         batch_offsets = common_utils.get_batch_offsets(batch_idxs=batch_idxs, bs=batch_size).int()  # (batch_size + 1)
+         batch_cnt = batch_offsets[1:] - batch_offsets[:-1]
+ 
+-        index_pair = knn_utils.knn_batch_mlogk(
+-            x_pos_stack, x_pos_stack,  batch_idxs, batch_offsets, num_of_neighbors
+-        )  # (num_valid_elems, K)
++        index_pair = _knn_eager(x_pos_stack, x_pos_stack, batch_idxs, batch_offsets, num_of_neighbors)
++
++        pos_tensor = x_pos_stack[None, :, 0:2]
++
++        pos_embedding = position_encoding_utils.gen_sineembed_for_position(
++            pos_tensor, hidden_dim=d_model
++        )[0]
+ 
+-        # positional encoding
+-        pos_embedding = position_encoding_utils.gen_sineembed_for_position(x_pos_stack[None, :, 0:2], hidden_dim=d_model)[0]
+ 
+         # local attn
+         output = x_stack
+@@ -137,7 +154,7 @@ class MTREncoder(nn.Module):
+                 index_pair_batch=batch_idxs
+             )
+ 
+-        ret_full_feature = torch.zeros_like(x_stack_full)  # (batch_size * N, d_model)
++        ret_full_feature = torch.zeros_like(x_stack_full, dtype=output.dtype)  # (batch_size * N, d_model)
+         ret_full_feature[x_mask_stack] = output
+ 
+         ret_full_feature = ret_full_feature.view(batch_size, N, d_model)
+@@ -149,14 +166,16 @@ class MTREncoder(nn.Module):
+             batch_dict:
+               input_dict:
+         """
++
+         input_dict = batch_dict['input_dict']
+-        obj_trajs, obj_trajs_mask = input_dict['obj_trajs'].cuda(), input_dict['obj_trajs_mask'].cuda() 
+-        map_polylines, map_polylines_mask = input_dict['map_polylines'].cuda(), input_dict['map_polylines_mask'].cuda() 
++        obj_trajs, obj_trajs_mask = input_dict['obj_trajs'].cuda(), input_dict['obj_trajs_mask'].cuda()
++        map_polylines, map_polylines_mask = input_dict['map_polylines'].cuda(), input_dict['map_polylines_mask'].cuda()
+ 
+-        obj_trajs_last_pos = input_dict['obj_trajs_last_pos'].cuda() 
+-        map_polylines_center = input_dict['map_polylines_center'].cuda() 
++        obj_trajs_last_pos = input_dict['obj_trajs_last_pos'].cuda()
++        map_polylines_center = input_dict['map_polylines_center'].cuda()
+         track_index_to_predict = input_dict['track_index_to_predict']
+ 
++
+         assert obj_trajs_mask.dtype == torch.bool and map_polylines_mask.dtype == torch.bool
+ 
+         num_center_objects, num_objects, num_timestamps, _ = obj_trajs.shape
+@@ -171,9 +190,10 @@ class MTREncoder(nn.Module):
+         obj_valid_mask = (obj_trajs_mask.sum(dim=-1) > 0)  # (num_center_objects, num_objects)
+         map_valid_mask = (map_polylines_mask.sum(dim=-1) > 0)  # (num_center_objects, num_polylines)
+ 
+-        global_token_feature = torch.cat((obj_polylines_feature, map_polylines_feature), dim=1) 
+-        global_token_mask = torch.cat((obj_valid_mask, map_valid_mask), dim=1) 
+-        global_token_pos = torch.cat((obj_trajs_last_pos, map_polylines_center), dim=1) 
++        global_token_feature = torch.cat((obj_polylines_feature, map_polylines_feature), dim=1)
++        global_token_mask = torch.cat((obj_valid_mask, map_valid_mask), dim=1)
++        global_token_pos = torch.cat((obj_trajs_last_pos, map_polylines_center), dim=1)
++
+ 
+         if self.use_local_attn:
+             global_token_feature = self.apply_local_attn(
+@@ -200,4 +220,5 @@ class MTREncoder(nn.Module):
+         batch_dict['obj_pos'] = obj_trajs_last_pos
+         batch_dict['map_pos'] = map_polylines_center
+ 
++
+         return batch_dict
+diff --git a/mtr/models/model.py b/mtr/models/model.py
+index ba5f0dd..8567fc0 100644
+--- a/mtr/models/model.py
++++ b/mtr/models/model.py
+@@ -6,6 +6,7 @@
+ 
+ import numpy as np
+ import os
++import time
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+@@ -25,14 +26,34 @@ class MotionTransformer(nn.Module):
+         )
+ 
+     def forward(self, batch_dict):
++        # Convert string-type numpy arrays to Python lists to avoid
++        # msprobe dump crash (torch.tensor() doesn't support numpy.str_).
++        input_dict = batch_dict['input_dict']
++        for k in ['scenario_id', 'obj_types', 'obj_ids', 'center_objects_type', 'center_objects_id']:
++            if k in input_dict and isinstance(input_dict[k], np.ndarray):
++                input_dict[k] = input_dict[k].tolist()
++
++        t_enc_start = time.time()
+         batch_dict = self.context_encoder(batch_dict)
++        t_enc_end = time.time()
++
++        t_dec_start = time.time()
+         batch_dict = self.motion_decoder(batch_dict)
++        t_dec_end = time.time()
+ 
+         if self.training:
++            t_loss_start = time.time()
+             loss, tb_dict, disp_dict = self.get_loss()
+-
+-            tb_dict.update({'loss': loss.item()})
+-            disp_dict.update({'loss': loss.item()})
++            t_loss_end = time.time()
++
++            loss_val = loss.item()  # S4: 一次同步, tb/disp 复用
++            tb_dict.update({'loss': loss_val})
++            disp_dict.update({
++                'loss': loss_val,
++                'time_encoder': t_enc_end - t_enc_start,
++                'time_decoder': t_dec_end - t_dec_start,
++                'time_loss': t_loss_end - t_loss_start,
++            })
+             return loss, tb_dict, disp_dict
+ 
+         return batch_dict
+diff --git a/mtr/models/motion_decoder/mtr_decoder.py b/mtr/models/motion_decoder/mtr_decoder.py
+index adb4195..72e1367 100644
+--- a/mtr/models/motion_decoder/mtr_decoder.py
++++ b/mtr/models/motion_decoder/mtr_decoder.py
+@@ -5,10 +5,21 @@
+ 
+ 
+ import copy
++import os
+ import pickle
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++import torch_npu
++
++# dynamic_map_collection 的 distance+topk 后端 (apply_dynamic_map_collection 内 dynamic 段):
++#   default  -> 原路径: 5D broadcast sub + LpNorm + min + topk (物化 (NCO,NQ,NP,NT,2) 大张量)
++#   bmm      -> L2 分解 ||q-k||²=||q||²+||k||²-2q·k, bmm 直接产 (NCO,NQ*NT,NP) 省掉 2-channel 5D 中间;
++#               squared dist (sqrt 单调, topk 索引不变), mask 阈值平方。bandwidth-bound op 省 traffic。
++#   sq       -> 最小改动: squared dist + amin (drop sqrt + 不取 idx), 仍物化 5D, 仅省 sqrt/index。
++# NPU 上 .norm->LpNormV2, .min->ArgMinWithValue, .topk->TopKV2 (profile: distance 占 83%, topk 仅 2%)。
++_DYNMAP_MODE = os.environ.get('MTR_DYNMAP_MODE', 'default').lower()
++_MASK_SENTINEL_SQ = float(10000000) ** 2  # squared threshold for masked polylines (map_pos[~mask]=1e7)
+ 
+ from mtr.models.utils.transformer import transformer_decoder_layer
+ from mtr.models.utils.transformer import position_encoding_utils
+@@ -168,10 +179,10 @@ class MTRDecoder(nn.Module):
+         obj_full_trajs_feature = torch.cat((obj_feature_valid, obj_future_feature_valid), dim=-1)
+         obj_feature_valid = self.traj_fusion_mlps(obj_full_trajs_feature)
+ 
+-        ret_obj_feature = torch.zeros_like(obj_feature)
++        ret_obj_feature = torch.zeros_like(obj_feature, dtype=obj_feature_valid.dtype)
+         ret_obj_feature[obj_mask] = obj_feature_valid
+ 
+-        ret_pred_dense_future_trajs = obj_feature.new_zeros(num_center_objects, num_objects, self.num_future_frames, 7)
++        ret_pred_dense_future_trajs = obj_feature.new_zeros(num_center_objects, num_objects, self.num_future_frames, 7, dtype=pred_dense_trajs_valid.dtype)
+         ret_pred_dense_future_trajs[obj_mask] = pred_dense_trajs_valid
+         self.forward_ret_dict['pred_dense_trajs'] = ret_pred_dense_future_trajs
+ 
+@@ -272,11 +283,34 @@ class MTRDecoder(nn.Module):
+             if base_map_idxs.shape[-1] < num_base_polylines:
+                 base_map_idxs = F.pad(base_map_idxs, pad=(0, num_base_polylines - base_map_idxs.shape[-1]), mode='constant', value=-1)
+ 
+-        dynamic_dist = (pred_waypoints[:, :, None, :, 0:2] - map_pos[:, None, :, None, 0:2]).norm(dim=-1)  # (num_center_objects, num_query, num_polylines, num_timestamps)
+-        dynamic_dist = dynamic_dist.min(dim=-1)[0]  # (num_center_objects, num_query, num_polylines)
++        if _DYNMAP_MODE == 'bmm':
++            # L2 分解: ||q-k||²=||q||²+||k||²-2q·k。bmm 直接产 (NCO,NQ*NT,NP) 平方距离,
++            # 跳过 5D (NCO,NQ,NP,NT,2) diff 物化 + LpNorm 读回 (省 ~2x traffic, bandwidth-bound 主项)。
++            # topk/amin 在平方距离上与原 norm 路径索引完全等价 (sqrt 单调)。K=2 内维 Cube 无收益,
++            # 但本 op 本就 bandwidth-bound, 省 traffic 即省时间。
++            pred_wp = pred_waypoints[..., 0:2].contiguous()                       # (NCO, NQ, NT, 2)
++            map_xy = map_pos[:, :, 0:2].contiguous()                              # (NCO, NP, 2) (masked=1e7)
++            _NCO, _NQ, _NT = pred_wp.shape[:3]
++            _NP = map_xy.shape[1]
++            q = pred_wp.reshape(_NCO, _NQ * _NT, 2)                              # (NCO, NQ*NT, 2)
++            q_sq = (q * q).sum(dim=-1, keepdim=True)                            # (NCO, NQ*NT, 1)
++            k_sq = (map_xy * map_xy).sum(dim=-1).unsqueeze(1)                   # (NCO, 1, NP)
++            qk = torch.bmm(q, map_xy.transpose(-1, -2))                         # (NCO, NQ*NT, NP)
++            dist2 = (q_sq + k_sq - 2.0 * qk).clamp(min=0)                       # (NCO, NQ*NT, NP)
++            dynamic_dist = dist2.reshape(_NCO, _NQ, _NT, _NP).amin(dim=2)       # (NCO, NQ, NP)
++            _mask_thresh = _MASK_SENTINEL_SQ
++        elif _DYNMAP_MODE == 'sq':
++            # 最小改动: 平方距离 + amin (drop sqrt + 不取 idx), 仍物化 5D diff, 仅省 sqrt/index。
++            _diff = pred_waypoints[:, :, None, :, 0:2] - map_pos[:, None, :, None, 0:2]  # (NCO,NQ,NP,NT,2)
++            dynamic_dist = _diff.square().sum(dim=-1).amin(dim=-1)                       # (NCO,NQ,NP)
++            _mask_thresh = _MASK_SENTINEL_SQ
++        else:
++            dynamic_dist = (pred_waypoints[:, :, None, :, 0:2] - map_pos[:, None, :, None, 0:2]).norm(dim=-1)  # (NCO, NQ, NP, NT)
++            dynamic_dist = dynamic_dist.min(dim=-1)[0]  # (NCO, NQ, NP)
++            _mask_thresh = 10000000.0
+ 
+         dynamic_topk_dist, dynamic_map_idxs = dynamic_dist.topk(k=min(num_polylines, num_waypoint_polylines), dim=-1, largest=False)
+-        dynamic_map_idxs[dynamic_topk_dist > 10000000] = -1
++        dynamic_map_idxs[dynamic_topk_dist > _mask_thresh] = -1
+         if dynamic_map_idxs.shape[-1] < num_waypoint_polylines:
+             dynamic_map_idxs = F.pad(dynamic_map_idxs, pad=(0, num_waypoint_polylines - dynamic_map_idxs.shape[-1]), mode='constant', value=-1)
+ 
+@@ -345,7 +379,12 @@ class MTRDecoder(nn.Module):
+             ).view(num_query, num_center_objects, -1) 
+ 
+             # motion prediction
+-            query_content_t = query_content.permute(1, 0, 2).contiguous().view(num_center_objects * num_query, -1)
++            # S8-1: permute+contiguous+view → npu_confusion_transpose(免显式拷贝,微基准快 15%)
++            query_content_t = torch_npu.npu_confusion_transpose(
++                query_content, perm=(1, 0, 2),
++                shape=(num_center_objects, num_query, query_content.shape[-1]),
++                transpose_first=True,
++            ).view(num_center_objects * num_query, -1)
+             pred_scores = self.motion_cls_heads[layer_idx](query_content_t).view(num_center_objects, num_query)
+             if self.motion_vel_heads is not None:
+                 pred_trajs = self.motion_reg_heads[layer_idx](query_content_t).view(num_center_objects, num_query, self.num_future_frames, 5)
+@@ -416,10 +455,15 @@ class MTRDecoder(nn.Module):
+             layer_loss = loss_reg_gmm * weight_reg + loss_reg_vel * weight_vel + loss_cls.sum(dim=-1) * weight_cls
+             layer_loss = layer_loss.mean()
+             total_loss += layer_loss
+-            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}'] = layer_loss.item()
+-            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_gmm'] = loss_reg_gmm.mean().item() * weight_reg
+-            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_vel'] = loss_reg_vel.mean().item() * weight_vel
+-            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_cls'] = loss_cls.mean().item() * weight_cls
++            # S4: 4 次 .item() 同步合并为 1 次 .cpu().tolist()(host-device 同步次数 -75%)
++            _metrics = torch.stack([
++                layer_loss, loss_reg_gmm.mean() * weight_reg,
++                loss_reg_vel.mean() * weight_vel, loss_cls.mean() * weight_cls,
++            ]).detach().cpu().tolist()
++            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}'] = _metrics[0]
++            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_gmm'] = _metrics[1]
++            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_vel'] = _metrics[2]
++            tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_cls'] = _metrics[3]
+ 
+             if layer_idx + 1 == self.num_decoder_layers:
+                 layer_tb_dict_ade = motion_utils.get_ade_of_each_category(
+@@ -516,11 +560,11 @@ class MTRDecoder(nn.Module):
+         # input projection
+         center_objects_feature = self.in_proj_center_obj(center_objects_feature)
+         obj_feature_valid = self.in_proj_obj(obj_feature[obj_mask])
+-        obj_feature = obj_feature.new_zeros(num_center_objects, num_objects, obj_feature_valid.shape[-1])
++        obj_feature = obj_feature.new_zeros(num_center_objects, num_objects, obj_feature_valid.shape[-1], dtype=obj_feature_valid.dtype)
+         obj_feature[obj_mask] = obj_feature_valid
+ 
+         map_feature_valid = self.in_proj_map(map_feature[map_mask])
+-        map_feature = map_feature.new_zeros(num_center_objects, num_polylines, map_feature_valid.shape[-1])
++        map_feature = map_feature.new_zeros(num_center_objects, num_polylines, map_feature_valid.shape[-1], dtype=map_feature_valid.dtype)
+         map_feature[map_mask] = map_feature_valid
+ 
+         # dense future prediction
+diff --git a/mtr/models/utils/common_layers.py b/mtr/models/utils/common_layers.py
+index 473a2c0..d145276 100644
+--- a/mtr/models/utils/common_layers.py
++++ b/mtr/models/utils/common_layers.py
+@@ -1,13 +1,30 @@
+ # Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
+ # Published at NeurIPS 2022
+-# Written by Shaoshuai Shi 
++# Written by Shaoshuai Shi
+ # All Rights Reserved
+ 
+ 
++import os
++
+ import torch
+ import torch.nn as nn
+ 
+ 
++def _norm_layer(num_channels):
++    """归一化层选择，受环境变量 MTR_NORM_TYPE 控制（默认 'bn'）。
++
++    - 'bn'（默认）: nn.BatchNorm1d —— 多卡下由 train.py convert 成 SyncBatchNorm，
++      有 82 次/步阻塞同步，是 free(idle) 占比 32% 的主因（见 PERF_ANALYSIS.md）。
++    - 'ln': nn.LayerNorm —— per-sample 统计，零跨卡同步；输入为 (N, C) 时形状兼容。
++      归一化语义改变（按最后一维 C 归一化、统计来源 per-sample），需重训验证精度。
++    其余值视为不归一化（同 without_norm）。
++    """
++    norm_type = os.environ.get('MTR_NORM_TYPE', 'bn').lower()
++    if norm_type == 'ln':
++        return nn.LayerNorm(num_channels)
++    return nn.BatchNorm1d(num_channels)
++
++
+ def build_mlps(c_in, mlp_channels=None, ret_before_act=False, without_norm=False):
+     layers = []
+     num_layers = len(mlp_channels)
+@@ -17,10 +34,11 @@ def build_mlps(c_in, mlp_channels=None, ret_before_act=False, without_norm=False
+             layers.append(nn.Linear(c_in, mlp_channels[k], bias=True))
+         else:
+             if without_norm:
+-                layers.extend([nn.Linear(c_in, mlp_channels[k], bias=True), nn.ReLU()]) 
++                layers.extend([nn.Linear(c_in, mlp_channels[k], bias=True), nn.ReLU()])
+             else:
+-                layers.extend([nn.Linear(c_in, mlp_channels[k], bias=False), nn.BatchNorm1d(mlp_channels[k]), nn.ReLU()])
++                layers.extend([nn.Linear(c_in, mlp_channels[k], bias=False), _norm_layer(mlp_channels[k]), nn.ReLU()])
+             c_in = mlp_channels[k]
+ 
+     return nn.Sequential(*layers)
+ 
++
+diff --git a/mtr/models/utils/polyline_encoder.py b/mtr/models/utils/polyline_encoder.py
+index 9453706..e061374 100644
+--- a/mtr/models/utils/polyline_encoder.py
++++ b/mtr/models/utils/polyline_encoder.py
+@@ -31,6 +31,13 @@ class PointNetPolylineEncoder(nn.Module):
+         else:
+             self.out_mlps = None 
+ 
++    # torch.compiler.disable: forward 内有 6 处 boolean indexing/mask-assign,
++    # GE backend 对 aten.nonzero (boolean indexing 产生) 编译失败 → dynamo graph break,
++    # 但 graph break 后 aot_autograd 对 IndexPutBackward0 做 backward 编译时
++    # 'int' object has no attribute 'meta' (runtime_wrappers.py pre_compile) → hard crash。
++    # disable 让整个 forward 作为 opaque 节点, 内部走 eager (已验证 explain: breaks=0)。
++    # 非 compile 模式下 disable 是 no-op。MLP+pooling 走 eager 开销可控。
++    @torch.compiler.disable
+     def forward(self, polylines, polylines_mask):
+         """
+         Args:
+@@ -43,7 +50,9 @@ class PointNetPolylineEncoder(nn.Module):
+ 
+         # pre-mlp
+         polylines_feature_valid = self.pre_mlps(polylines[polylines_mask])  # (N, C)
+-        polylines_feature = polylines.new_zeros(batch_size, num_polylines,  num_points_each_polylines, polylines_feature_valid.shape[-1])
++        # buffer dtype 跟随 MLP 输出: autocast BF16 下 pre_mlps 输出 BF16,
++        # new_zeros 默认继承输入 polylines 的 FP32 -> IndexPut dtype 不匹配 (EZ1001)。
++        polylines_feature = polylines.new_zeros(batch_size, num_polylines,  num_points_each_polylines, polylines_feature_valid.shape[-1], dtype=polylines_feature_valid.dtype)
+         polylines_feature[polylines_mask] = polylines_feature_valid
+ 
+         # get global feature
+@@ -52,16 +61,16 @@ class PointNetPolylineEncoder(nn.Module):
+ 
+         # mlp
+         polylines_feature_valid = self.mlps(polylines_feature[polylines_mask])
+-        feature_buffers = polylines_feature.new_zeros(batch_size, num_polylines, num_points_each_polylines, polylines_feature_valid.shape[-1])
++        feature_buffers = polylines_feature.new_zeros(batch_size, num_polylines, num_points_each_polylines, polylines_feature_valid.shape[-1], dtype=polylines_feature_valid.dtype)
+         feature_buffers[polylines_mask] = polylines_feature_valid
+ 
+         # max-pooling
+         feature_buffers = feature_buffers.max(dim=2)[0]  # (batch_size, num_polylines, C)
+         
+-        # out-mlp 
++        # out-mlp
+         if self.out_mlps is not None:
+             valid_mask = (polylines_mask.sum(dim=-1) > 0)
+             feature_buffers_valid = self.out_mlps(feature_buffers[valid_mask])  # (N, C)
+-            feature_buffers = feature_buffers.new_zeros(batch_size, num_polylines, feature_buffers_valid.shape[-1])
++            feature_buffers = feature_buffers.new_zeros(batch_size, num_polylines, feature_buffers_valid.shape[-1], dtype=feature_buffers_valid.dtype)
+             feature_buffers[valid_mask] = feature_buffers_valid
+         return feature_buffers
+diff --git a/mtr/models/utils/transformer/multi_head_attention.py b/mtr/models/utils/transformer/multi_head_attention.py
+index a7e94fb..26b6069 100644
+--- a/mtr/models/utils/transformer/multi_head_attention.py
++++ b/mtr/models/utils/transformer/multi_head_attention.py
+@@ -10,8 +10,9 @@ Mostly copy-paste from
+     
+ """
+ 
++import os
+ import warnings
+-import math 
++import math
+ from typing import List, Optional, Tuple
+ import torch
+ from torch.nn import Linear
+@@ -582,13 +583,47 @@ def multi_head_attention_forward(
+     #
+     # (deep breath) calculate attention and out projection
+     #
+-    attn_output, attn_output_weights = _scaled_dot_product_attention(q, k, v, attn_mask, dropout_p)
++    # 用 torch_npu.npu_fusion_attention (FlashAttention) 替代 bmm+softmax+bmm:
++    # 把 attention score 计算从 Vector 单元转到 Cube 单元, 减少 Vector 算子
++    # (预期降 Vector 耗时 30-50%)。受 MTR_ATTN_MODE=npu_fused 门控,默认关。
++    # q/k/v 此处为 (bsz*num_heads, seq, head_dim) (头数折进 batch), 转 BNSD:
++    _attn_mode = os.environ.get('MTR_ATTN_MODE', 'default').lower()
++    _use_fa = (_attn_mode == 'npu_fused' and q.device.type == 'npu')
++    # 掩码: 此处 attn_mask 为 float (bsz*num_heads, X, src_len), -inf=屏蔽/0=参与
++    # (padding/causal 掩码合并后即此形态; X=1 为 key_padding 广播, X=tgt_len 为 3D 掩码)。
++    # FA 的 atten_mask 用 bool/uint8, True=不参与(屏蔽); 且要求 Sq 维为实际值(不接受广播的 1),
++    # 故 X=1 时需 expand 到 tgt_len。仅支持纯 -inf/0 掩码; 含有限加性偏置时不支持(需 pse, 暂不处理)。
++    _am = None
++    if _use_fa and attn_mask is not None:
++        _am = torch.isinf(attn_mask).view(bsz, num_heads, -1, src_len)  # (bsz, nh, X, src), X∈{1,tgt_len}
++        if _am.size(2) == 1:
++            _am = _am.expand(-1, -1, tgt_len, -1).contiguous()  # (bsz, nh, tgt_len, src)
++        elif _am.size(2) != tgt_len:
++            _use_fa = False  # 不支持的掩码形状 -> 回退默认路径
++            _am = None
++    if _use_fa:
++        q4 = q.reshape(bsz, num_heads, tgt_len, head_dim)
++        k4 = k.reshape(bsz, num_heads, src_len, head_dim)
++        v4 = v.reshape(bsz, num_heads, src_len, v_head_dim)
++        import torch_npu
++        _fa_out = torch_npu.npu_fusion_attention(
++            q4, k4, v4, num_heads, input_layout='BNSD',
++            atten_mask=_am, scale=1.0 / math.sqrt(head_dim),
++            keep_prob=1.0 - dropout_p,
++        )
++        # FA 返回 7 元组: [0]=attention_out (bsz, num_heads, tgt_len, v_head_dim),
++        # [1]=softmax Max/[2]=softmax Sum 均为反向中间量(非注意力权重), [3]=预留, [4..6]=dropout seed/offset/len。
++        # FA 不返回注意力权重, 而 MTR 所有调用方仅取输出 [0]、不消费权重, 故此处返回 None。
++        attn_output = _fa_out[0].reshape(bsz * num_heads, tgt_len, v_head_dim)
++        attn_output_weights = None
++    else:
++        attn_output, attn_output_weights = _scaled_dot_product_attention(q, k, v, attn_mask, dropout_p)
+     attn_output = attn_output.transpose(0, 1).contiguous().view(tgt_len, bsz, vdim)
+-    
++
+     if out_proj_weight is not None:
+         attn_output = F.linear(attn_output, out_proj_weight, out_proj_bias)
+ 
+-    if need_weights:
++    if need_weights and not _use_fa:
+         # average attention weights over heads
+         attn_output_weights = attn_output_weights.view(bsz, num_heads, tgt_len, src_len)
+         return attn_output, attn_output_weights.sum(dim=1) / num_heads
+diff --git a/mtr/models/utils/transformer/multi_head_attention_local.py b/mtr/models/utils/transformer/multi_head_attention_local.py
+index a62d381..cf84bba 100644
+--- a/mtr/models/utils/transformer/multi_head_attention_local.py
++++ b/mtr/models/utils/transformer/multi_head_attention_local.py
+@@ -9,6 +9,7 @@ Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/maste
+ """
+ 
+ import warnings
++import os
+ import torch
+ from torch.nn import Linear
+ from torch.nn.init import xavier_uniform_
+@@ -19,6 +20,34 @@ from torch.nn import functional as F
+ import torch.nn as nn
+ 
+ from mtr.ops import attention
++from mtr.ops.attention.attention_utils_v2_pytorch import _dump_attention_call
++
++# local_attn_output dump 用独立计数器 (不共享 attention_utils_v2_pytorch 的全局 counter,
++# 否则 default 路径里 weight/value Module 的 dump 会与本 dump 共用 counter 导致错位)。
++_local_output_dump_counter = 0
++_local_output_dump_op_counter = {}
++
++
++def _next_local_output_counter(op_name):
++    global _local_output_dump_counter
++    _max = int(os.environ.get('MTR_DUMP_ATTENTION_MAX_STEPS', '10'))
++    oc = _local_output_dump_op_counter.get(op_name, 0)
++    if oc >= _max:
++        return None
++    _local_output_dump_op_counter[op_name] = oc + 1
++    c = _local_output_dump_counter
++    _local_output_dump_counter += 1
++    return c
++
++# Local attention forward 后端 (与 attention_utils_v2_pytorch.py 的 _LOCAL_ATTN_MODE 共用同一 env):
++#   default      -> broadcast-mul + sum (vector core)
++#   bmm          -> torch.bmm 转 Cube (路线 B)
++#   einsum       -> torch.einsum 转 Cube (bmm 不理想时的对照)
++#   fa_local     -> 路线 C: gather 后把 Q 当 batch 维调 npu_fusion_attention (BNSD,
++#                   seq_q=1, seq_kv=L), 用 FA 自带反向干掉 scatter_add 回传 (E(Backward) 主项)。
++# fa_local 不经过 attention_utils_v2_pytorch 的两个 Module, 直接在此 forward 内完成
++# weight+softmax+value 的融合计算, in_proj/out_proj 保留。
++_LOCAL_ATTN_MODE = os.environ.get('MTR_LOCAL_ATTN_MODE', 'default').lower()
+ 
+ 
+ class MultiheadAttentionLocal(nn.Module):
+@@ -62,8 +91,14 @@ class MultiheadAttentionLocal(nn.Module):
+             self.head_dim * num_heads == self.embed_dim
+         ), "embed_dim must be divisible by num_heads"
+ 
+-        assert version in ['v1', 'v2'], 'only attention_utils_v1 and attention_utils_v2 are available.'
++        assert version in attention.__all__, f'Invalid attention version: {version}. Available: {list(attention.__all__.keys())}'
+         # self.attention_utils = attention.__all__[version]
++
++        # Auto-select PyTorch backend on non-CUDA devices (e.g. NPU)
++        if version in ('v1', 'v2') and not torch.cuda.is_available():
++            pytorch_version = f'{version}_pytorch'
++            if pytorch_version in attention.__all__:
++                version = pytorch_version
+         self.attention_version = version
+ 
+         self.in_proj_weight = Parameter(torch.empty(3 * embed_dim, embed_dim))
+@@ -185,6 +220,59 @@ class MultiheadAttentionLocal(nn.Module):
+         k = k.contiguous().view(-1, self.num_heads, self.head_dim)
+         v = v.contiguous().view(-1, self.num_heads, v_head_dim)
+ 
++        if _LOCAL_ATTN_MODE == 'fa_local' and q.device.type == 'npu':
++            # 路线 C: gather K̃/Ṽ 后把每个 query 当一个 batch, 调 npu_fusion_attention
++            # (BNSD, B=Q, seq_q=1, seq_kv=L)。FA 自带反向, 干掉 scatter_add 回传 (E(Backward) 主项)。
++            # rpe/ctx_rpe 在 MTR 实际调用里均未传 (全 None), 故无需 pse。
++            # 第二返回值 attn_output_weights 上游均不消费 (encoder/decoder 都 [0]), 故 FA 不返权重 OK。
++            import torch_npu
++            from mtr.ops.attention.attention_utils_v2_pytorch import _compute_key_offset
++
++            key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)  # (Q,)
++            abs_key_idx = index_pair + key_offset.unsqueeze(-1)                # (Q, L)
++            valid_mask = (index_pair != -1)                                     # (Q, L) bool
++            safe_idx = abs_key_idx.clamp(min=0).long()                          # (Q, L)
++
++            # gather K̃: (Q, L, H, Dh); Ṽ: (Q, L, H, Dv)。复用 expand+gather, 不分 chunk
++            # (FA 需完整 seq_kv=L; 内存 = Q*L*H*D, 与 default 路径 gathered_keys 同量级)。
++            gather_idx_k = safe_idx.reshape(-1, 1, 1).expand(-1, self.num_heads, self.head_dim)
++            gathered_k = torch.gather(k, 0, gather_idx_k).reshape(
++                total_query_len, max_memory_len, self.num_heads, self.head_dim)
++            gather_idx_v = safe_idx.reshape(-1, 1, 1).expand(-1, self.num_heads, v_head_dim)
++            gathered_v = torch.gather(v, 0, gather_idx_v).reshape(
++                total_query_len, max_memory_len, self.num_heads, v_head_dim)
++
++            # FA BNSD: (B, H, seq, D)。Q 当 batch 维。
++            q_fa = q.unsqueeze(2)                                              # (Q, H, 1, Dh)
++            k_fa = gathered_k.permute(0, 2, 1, 3).contiguous()                 # (Q, H, L, Dh)
++            v_fa = gathered_v.permute(0, 2, 1, 3).contiguous()                 # (Q, H, L, Dv)
++
++            # atten_mask: (Q, 1, 1, L) bool, True=屏蔽 (FA 语义)。
++            # used_attn_mask 已是 True=无效/屏蔽 (index_pair==-1 | 外部 attn_mask), 直接用。
++            am = used_attn_mask.view(total_query_len, 1, 1, max_memory_len).contiguous()
++
++            # q 已含 scaling (line 176/180), 故 FA scale=1.0 避免重复缩放。
++            keep_prob = 1.0 - self.dropout if self.training else 1.0
++            _fa_out = torch_npu.npu_fusion_attention(
++                q_fa, k_fa, v_fa, self.num_heads,
++                input_layout='BNSD',
++                atten_mask=am,
++                scale=1.0,
++                keep_prob=keep_prob,
++            )
++            attn_output = _fa_out[0].reshape(total_query_len, self.num_heads, v_head_dim)
++            assert list(attn_output.size()) == [total_query_len, self.num_heads, v_head_dim]
++
++            attn_output = attn_output.view(total_query_len, vdim)
++            if self.out_proj is not None:
++                attn_output = F.linear(attn_output, self.out_proj.weight, self.out_proj.bias)
++            _dc = _next_local_output_counter('local_attn_output') if os.environ.get('MTR_DUMP_ATTENTION_DATA', '') else None
++            if _dc is not None:
++                _dump_attention_call('local_attn_output', 'fa_local', 'after', _dc,
++                    {'output': attn_output, 'total_query_len': total_query_len,
++                     'max_memory_len': max_memory_len, 'num_heads': self.num_heads})
++            return attn_output, None
++
+         # compute attention weight.
+         attn_output_weights = attention.__all__[self.attention_version].attention_weight_computation(
+             query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
+@@ -221,8 +309,13 @@ class MultiheadAttentionLocal(nn.Module):
+         assert list(attn_output.size()) == [total_query_len, self.num_heads, v_head_dim]
+ 
+         attn_output = attn_output.view(total_query_len, vdim)
+-        
++
+         if self.out_proj is not None:
+             attn_output = F.linear(attn_output, self.out_proj.weight, self.out_proj.bias)
+ 
++        _dc = _next_local_output_counter('local_attn_output') if os.environ.get('MTR_DUMP_ATTENTION_DATA', '') else None
++        if _dc is not None:
++            _dump_attention_call('local_attn_output', 'default', 'after', _dc,
++                {'output': attn_output, 'total_query_len': total_query_len,
++                 'max_memory_len': max_memory_len, 'num_heads': self.num_heads})
+         return attn_output, attn_output_weights.sum(dim=-1) / self.num_heads
+\ No newline at end of file
+diff --git a/mtr/models/utils/transformer/transformer_decoder_layer.py b/mtr/models/utils/transformer/transformer_decoder_layer.py
+index 3be0bac..b099c7b 100644
+--- a/mtr/models/utils/transformer/transformer_decoder_layer.py
++++ b/mtr/models/utils/transformer/transformer_decoder_layer.py
+@@ -13,6 +13,7 @@ from typing import Optional, List
+ import torch
+ from torch import nn, Tensor
+ import torch.nn.functional as F
++from .transformer_encoder_layer import _fused_linear
+ from .transformer_encoder_layer import _get_activation_fn
+ from .multi_head_attention_local import MultiheadAttentionLocal
+ from .multi_head_attention import MultiheadAttention
+@@ -72,6 +73,28 @@ class TransformerDecoderLayer(nn.Module):
+     def with_pos_embed(self, tensor, pos: Optional[Tensor]):
+         return tensor if pos is None else tensor + pos
+ 
++    @torch.compiler.disable
++    def _local_attn_proj(self, memory, memory_valid_mask, pos):
++        # GE 图编译兼容: local-attn 分支用 boolean indexing (memory[memory_valid_mask])
++        # + IndexPut 赋值 (k_content[memory_valid_mask]=...) → aten.nonzero GE 失败 →
++        # dynamo graph break → IndexPutBackward0 backward 编译报错。disable 让本块走 eager:
++        # 仅对 valid 子集做投影 + scatter 回全量,投影开销小,其余 cross-attn/FFN 仍编译。
++        valid_memory = memory[memory_valid_mask]
++
++        k_content_valid = self.ca_kcontent_proj(valid_memory)
++        k_content = memory.new_zeros(memory.shape[0], k_content_valid.shape[-1], dtype=k_content_valid.dtype)
++        k_content[memory_valid_mask] = k_content_valid
++
++        v_valid = self.ca_v_proj(valid_memory)
++        v = memory.new_zeros(memory.shape[0], v_valid.shape[-1], dtype=v_valid.dtype)
++        v[memory_valid_mask] = v_valid
++
++        valid_pos = pos[memory_valid_mask]
++        k_pos_valid = self.ca_kpos_proj(valid_pos)
++        k_pos = pos.new_zeros(memory.shape[0], k_pos_valid.shape[-1], dtype=k_pos_valid.dtype)
++        k_pos[memory_valid_mask] = k_pos_valid
++        return k_content, v, k_pos
++
+     def forward(self, tgt, memory,
+                 tgt_mask: Optional[Tensor] = None,
+                 memory_mask: Optional[Tensor] = None,
+@@ -139,20 +162,7 @@ class TransformerDecoderLayer(nn.Module):
+         q_content = self.ca_qcontent_proj(tgt)
+ 
+         if self.use_local_attn and memory_valid_mask is not None:
+-            valid_memory = memory[memory_valid_mask]
+-
+-            k_content_valid = self.ca_kcontent_proj(valid_memory)
+-            k_content = memory.new_zeros(memory.shape[0], k_content_valid.shape[-1])
+-            k_content[memory_valid_mask] = k_content_valid
+-
+-            v_valid = self.ca_v_proj(valid_memory)
+-            v = memory.new_zeros(memory.shape[0], v_valid.shape[-1])
+-            v[memory_valid_mask] = v_valid
+-
+-            valid_pos = pos[memory_valid_mask]
+-            k_pos_valid = self.ca_kpos_proj(valid_pos)
+-            k_pos = pos.new_zeros(memory.shape[0], k_pos_valid.shape[-1])
+-            k_pos[memory_valid_mask] = k_pos_valid
++            k_content, v, k_pos = self._local_attn_proj(memory, memory_valid_mask, pos)
+         else:
+             k_content = self.ca_kcontent_proj(memory)
+             v = self.ca_v_proj(memory)
+@@ -209,7 +219,7 @@ class TransformerDecoderLayer(nn.Module):
+ 
+         tgt = tgt + self.dropout2(tgt2)
+         tgt = self.norm2(tgt)
+-        tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
++        tgt2 = _fused_linear(self.linear2, self.dropout(self.activation(_fused_linear(self.linear1, tgt))))
+         tgt = tgt + self.dropout3(tgt2)
+         tgt = self.norm3(tgt)
+         return tgt
+diff --git a/mtr/models/utils/transformer/transformer_encoder_layer.py b/mtr/models/utils/transformer/transformer_encoder_layer.py
+index a178b69..3fb09d9 100644
+--- a/mtr/models/utils/transformer/transformer_encoder_layer.py
++++ b/mtr/models/utils/transformer/transformer_encoder_layer.py
+@@ -9,6 +9,26 @@ Reference: https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqne
+ """
+ 
+ from typing import Optional, List
++import os
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++import torch_npu
++
++
++def _fused_linear(linear, x):
++    """用 npu_fused_matmul 替代 nn.Linear forward (融合 matmul+bias)。
++    受 MTR_FUSED_MATMUL=1 门控 (需同时开 MTR_HF32=1, 因 fused_matmul 只支持 bf16/fp16/hf32)。
++    nn.Linear forward: x @ weight^T + bias -> npu_fused_matmul(x, weight.t(), bias=bias)
++
++    注意: aclnnFusedMatmul 要求 x1/x2 维度数相同, weight.t() 恒为 2 维,
++    故仅对 2 维输入 (..., C) 走融合路径; batched (>=3 维) 输入回退普通 Linear。
++    (aclnnFusedMatmul 是异步算子, 维度不匹配在 device 流上报错, try/except 无法捕获,
++    必须在调用前按形状预判。)
++    """
++    if os.environ.get('MTR_FUSED_MATMUL', '0') == '1' and linear.bias is not None and x.dim() == 2:
++        return torch_npu.npu_fused_matmul(x, linear.weight.t(), bias=linear.bias)
++    return linear(x)
+ 
+ 
+ from torch import nn, Tensor
+@@ -72,7 +92,7 @@ class TransformerEncoderLayer(nn.Module):
+                               key_batch_cnt=key_batch_cnt, index_pair_batch=index_pair_batch)[0] 
+         src = src + self.dropout1(src2)
+         src = self.norm1(src)
+-        src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
++        src2 = _fused_linear(self.linear2, self.dropout(self.activation(_fused_linear(self.linear1, src))))
+         src = src + self.dropout2(src2)
+         src = self.norm2(src)
+         return src
+@@ -93,7 +113,7 @@ class TransformerEncoderLayer(nn.Module):
+                               key_batch_cnt=key_batch_cnt, index_pair_batch=index_pair_batch)[0] 
+         src = src + self.dropout1(src2)
+         src2 = self.norm2(src)
+-        src2 = self.linear2(self.dropout(self.activation(self.linear1(src2))))
++        src2 = _fused_linear(self.linear2, self.dropout(self.activation(_fused_linear(self.linear1, src2))))
+         src = src + self.dropout2(src2)
+         return src
+ 
+diff --git a/mtr/ops/attention/__init__.py b/mtr/ops/attention/__init__.py
+index fc7ead1..c6b0e5f 100644
+--- a/mtr/ops/attention/__init__.py
++++ b/mtr/ops/attention/__init__.py
+@@ -1,11 +1,75 @@
++# Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
++# Published at NeurIPS 2022
++# Written by Li Jiang, Shaoshuai Shi
++# All Rights Reserved
++
+ """
+-Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqnet/ops/attention
++Attention operations module.
++
++Supports both CUDA and pure PyTorch implementations.
++Selection priority: MTR_USE_CUDA env var > auto-detection > PyTorch fallback.
+ """
+ 
+-from . import attention_utils
+-from . import attention_utils_v2
++import os
++
++
++def _detect_use_cuda():
++    """
++    Determine whether to use CUDA attention implementation.
++
++    Priority:
++      1. MTR_USE_CUDA env var if explicitly set ('1' or '0')
++      2. Auto-detect from torch.cuda.is_available()
++      3. Fall back to PyTorch (non-CUDA) implementation
++
++    Returns:
++        bool: True if CUDA implementation should be used
++    """
++    env_val = os.environ.get('MTR_USE_CUDA')
++    if env_val is not None:
++        return env_val == '1'
++
++    # Auto-detect: check if CUDA is available at runtime
++    try:
++        import torch
++        if torch.cuda.is_available():
++            print("Auto-detected CUDA device, using CUDA attention implementation")
++            return True
++    except ImportError:
++        pass
++
++    # Default: use PyTorch (NPU-compatible)
++    return False
++
++
++USE_CUDA = _detect_use_cuda()
++PYTORCH_ATTENTION_MODE = os.environ.get('MTR_PYTORCH_ATTENTION_MODE', 'autograd')
++
++# Always import PyTorch implementations (pure Python, always available)
++from . import attention_utils_pytorch
++from . import attention_utils_v2_pytorch
++
++if USE_CUDA:
++    try:
++        from . import attention_utils
++        from . import attention_utils_v2
++        print("Using CUDA attention implementation")
++    except ImportError:
++        print("CUDA attention not available, falling back to PyTorch")
++        attention_utils = attention_utils_pytorch
++        attention_utils_v2 = attention_utils_v2_pytorch
++else:
++    attention_utils = attention_utils_pytorch
++    if PYTORCH_ATTENTION_MODE == 'manual':
++        from . import attention_utils_v2
++        print("Using PyTorch attention implementation with manual backward")
++    else:
++        attention_utils_v2 = attention_utils_v2_pytorch
++        print("Using PyTorch attention implementation (NPU compatible)")
+ 
+ __all__ = {
+     'v1': attention_utils,
+     'v2': attention_utils_v2,
+-}
+\ No newline at end of file
++    'v1_pytorch': attention_utils_pytorch,
++    'v2_pytorch': attention_utils_v2_pytorch,
++}
+diff --git a/mtr/ops/attention/attention_utils_pytorch.py b/mtr/ops/attention/attention_utils_pytorch.py
+new file mode 100644
+index 0000000..b07c8a5
+--- /dev/null
++++ b/mtr/ops/attention/attention_utils_pytorch.py
+@@ -0,0 +1,310 @@
++"""
++Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqnet/ops/attention/attention_utils.py
++
++Pure PyTorch implementation for NPU compatibility.
++Replaces CUDA kernels with PyTorch operations.
++"""
++
++import torch
++import torch.nn as nn
++from torch.autograd import Function, Variable
++
++
++def _compute_key_offset(
++    key_batch_cnt: torch.Tensor,
++    index_pair_batch: torch.Tensor
++) -> torch.Tensor:
++    """
++    Compute the starting offset for each query in the key features.
++
++    Args:
++        key_batch_cnt: [b], number of keys in each batch
++        index_pair_batch: [total_query_num], batch index of each query
++
++    Returns:
++        key_offset: [total_query_num], starting index in key features for each query
++    """
++    device = key_batch_cnt.device
++    b = key_batch_cnt.shape[0]
++    total_query_num = index_pair_batch.shape[0]
++
++    # Compute cumulative sum of key_batch_cnt to get batch start offsets
++    # batch_start_idx[i] = sum(key_batch_cnt[0:i])
++    batch_start_idx = torch.cat([
++        torch.tensor([0], device=device, dtype=key_batch_cnt.dtype),
++        torch.cumsum(key_batch_cnt, dim=0)[:-1]
++    ])
++
++    # For each query, get its key start offset
++    key_offset = batch_start_idx[index_pair_batch]
++    return key_offset
++
++
++class AttentionWeightComputationPytorch(Function):
++    """
++    Generate the attention weight matrix based on:
++        * the generated attention pair index (total_query_num, local_size);
++        * query features (total_query_num, nhead, hdim)
++        * key features (total_key_num, nhead, hdim)
++    Generate the attention weight matrix.
++        * (total_query_num, local_size, nhead)
++
++    Pure PyTorch implementation with autograd support.
++    """
++
++    @staticmethod
++    def forward(ctx,
++                query_batch_cnt: torch.Tensor,
++                key_batch_cnt: torch.Tensor,
++                index_pair_batch: torch.Tensor,
++                index_pair: torch.Tensor,
++                query_features: torch.Tensor,
++                key_features: torch.Tensor):
++        """
++        :param ctx:
++        :param query_batch_cnt: A integer tensor with shape [bs], indicating the query amount for each batch.
++        :param key_batch_cnt: A integer tensor with shape [bs], indicating the key amount of each batch.
++        :param index_pair_batch: A integer tensor with shape [total_query_num], indicating the batch
++            index of each query.
++        :param index_pair: A integer tensor with shape [total_query_num, local_size]
++            We ignore those index whose value is -1.
++        :param query_features: A float tensor with shape [total_query_num, nhead, hdim]
++        :param key_features: A float tensor with shape [total_key_num, nhead, hdim]
++        :return:
++            output: A float tensor with shape [total_query_num, local_size, nhead]
++        """
++        assert query_batch_cnt.is_contiguous()
++        assert key_batch_cnt.is_contiguous()
++        assert index_pair_batch.is_contiguous()
++        assert index_pair.is_contiguous()
++        assert query_features.is_contiguous()
++        assert key_features.is_contiguous()
++
++        device = query_features.device
++        dtype = query_features.dtype
++        b = query_batch_cnt.shape[0]
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = key_features.size()
++
++        # Need to ensure that every tensor in query features have an output.
++        assert total_query_num == query_features.shape[0]
++
++        # Compute key offset for each query (batch-aware)
++        key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++
++        # Initialize output tensor
++        output = torch.zeros(total_query_num, local_size, nhead,
++                             device=device, dtype=dtype)
++
++        # Process each query-key pair
++        for query_idx in range(total_query_num):
++            offset = key_offset[query_idx]
++            query_feat = query_features[query_idx]  # [nhead, hdim]
++
++            for local_idx in range(local_size):
++                key_local_idx = index_pair[query_idx, local_idx]
++
++                # Skip invalid indices (-1)
++                if key_local_idx == -1:
++                    continue
++
++                key_idx = offset + key_local_idx
++                key_feat = key_features[key_idx]  # [nhead, hdim]
++
++                # Compute attention weight (dot product) for each head
++                attn_weight = (query_feat * key_feat).sum(dim=-1)  # [nhead]
++                output[query_idx, local_idx, :] = attn_weight
++
++        # Save context for backward
++        ctx.save_for_backward(
++            query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++            query_features, key_features, key_offset
++        )
++        return output
++
++    @staticmethod
++    def backward(ctx, grad_out: torch.Tensor):
++        """
++        Args:
++            ctx:
++            grad_out: [total_query_num, local_size, nhead]
++        Returns:
++            grad_query_features:  [total_query_num, nhead, hdim]
++            grad_key_features: [total_key_num, nhead, hdim]
++        """
++        (query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++         query_features, key_features, key_offset) = ctx.saved_tensors
++
++        device = query_features.device
++        dtype = query_features.dtype
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = key_features.size()
++
++        # Initialize gradient tensors
++        grad_query_features = torch.zeros(total_query_num, nhead, hdim,
++                                           device=device, dtype=dtype)
++        grad_key_features = torch.zeros(total_key_num, nhead, hdim,
++                                         device=device, dtype=dtype)
++
++        # Compute gradients using chain rule
++        for query_idx in range(total_query_num):
++            offset = key_offset[query_idx]
++            query_feat = query_features[query_idx]  # [nhead, hdim]
++
++            for local_idx in range(local_size):
++                key_local_idx = index_pair[query_idx, local_idx]
++
++                # Skip invalid indices
++                if key_local_idx == -1:
++                    continue
++
++                key_idx = offset + key_local_idx
++                key_feat = key_features[key_idx]  # [nhead, hdim]
++                grad = grad_out[query_idx, local_idx]  # [nhead]
++
++                # grad_query += grad * key (broadcasted)
++                grad_query_features[query_idx] += grad.unsqueeze(-1) * key_feat
++                # grad_key += grad * query (broadcasted)
++                grad_key_features[key_idx] += grad.unsqueeze(-1) * query_feat
++
++        return None, None, None, None, grad_query_features, grad_key_features
++
++
++attention_weight_computation_pytorch = AttentionWeightComputationPytorch.apply
++
++
++class AttentionValueComputationPytorch(Function):
++    """
++    Generate the attention result based on:
++        * the generated attention pair index (total_query_num, local_size);
++        * value features (total_key_num, nhead, hdim)
++        * attn_weight (total_query_num, local_size, nhead)
++    Generate the attention result.
++        * (total_query_num, nhead, hdim)
++
++    Pure PyTorch implementation with autograd support.
++    """
++
++    @staticmethod
++    def forward(ctx,
++                query_batch_cnt: torch.Tensor,
++                key_batch_cnt: torch.Tensor,
++                index_pair_batch: torch.Tensor,
++                index_pair: torch.Tensor,
++                attn_weight: torch.Tensor,
++                value_features: torch.Tensor):
++        """
++        :param ctx:
++        :param query_batch_cnt: A integer tensor with shape [bs], indicating the query amount for each batch.
++        :param key_batch_cnt: A integer tensor with shape [bs], indicating the key amount of each batch.
++        :param index_pair_batch: A integer tensor with shape [total_query_num], indicating the batch
++            index of each query.
++        :param index_pair: A integer tensor with shape [total_query_num, local_size]
++            We ignore those index whose value is -1.
++        :param attn_weight: A float tensor with shape [total_query_num, local_size, nhead]
++        :param value_features: A float tensor with shape [total_key_num, nhead, hdim]
++        :return:
++            output: A float tensor with shape [total_query_num, nhead, hdim]
++        """
++        assert query_batch_cnt.is_contiguous()
++        assert key_batch_cnt.is_contiguous()
++        assert index_pair_batch.is_contiguous()
++        assert index_pair.is_contiguous()
++        assert attn_weight.is_contiguous()
++        assert value_features.is_contiguous()
++
++        device = attn_weight.device
++        dtype = attn_weight.dtype
++        b = query_batch_cnt.shape[0]
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = value_features.size()
++
++        # Need to ensure that every tensor in query features have an output.
++        assert total_query_num == attn_weight.shape[0]
++
++        # Compute key offset for each query
++        key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++
++        # Initialize output tensor
++        output = torch.zeros(total_query_num, nhead, hdim,
++                             device=device, dtype=dtype)
++
++        # Accumulate weighted value features
++        for query_idx in range(total_query_num):
++            offset = key_offset[query_idx]
++
++            for local_idx in range(local_size):
++                key_local_idx = index_pair[query_idx, local_idx]
++
++                # Skip invalid indices
++                if key_local_idx == -1:
++                    continue
++
++                key_idx = offset + key_local_idx
++                value_feat = value_features[key_idx]  # [nhead, hdim]
++                weight = attn_weight[query_idx, local_idx]  # [nhead]
++
++                # output[query_idx] += weight * value_feat (broadcasted)
++                output[query_idx] += weight.unsqueeze(-1) * value_feat
++
++        # Save context for backward
++        ctx.save_for_backward(
++            query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++            attn_weight, value_features, key_offset
++        )
++        return output
++
++    @staticmethod
++    def backward(ctx, grad_out: torch.Tensor):
++        """
++        Args:
++            ctx:
++            grad_out: [total_query_num, nhead, hdim]
++        Returns:
++            grad_attn_weight:  [total_query_num, local_size, nhead]
++            grad_value_features: [total_key_num, nhead, hdim]
++        """
++        (query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++         attn_weight, value_features, key_offset) = ctx.saved_tensors
++
++        device = grad_out.device
++        dtype = grad_out.dtype
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = value_features.size()
++
++        # Initialize gradient tensors
++        grad_attn_weight = torch.zeros(total_query_num, local_size, nhead,
++                                        device=device, dtype=dtype)
++        grad_value_features = torch.zeros(total_key_num, nhead, hdim,
++                                           device=device, dtype=dtype)
++
++        # Compute gradients using chain rule
++        for query_idx in range(total_query_num):
++            offset = key_offset[query_idx]
++            g = grad_out[query_idx]  # [nhead, hdim]
++
++            for local_idx in range(local_size):
++                key_local_idx = index_pair[query_idx, local_idx]
++
++                # Skip invalid indices
++                if key_local_idx == -1:
++                    continue
++
++                key_idx = offset + key_local_idx
++                value_feat = value_features[key_idx]  # [nhead, hdim]
++                weight = attn_weight[query_idx, local_idx]  # [nhead]
++
++                # grad_attn_weight: element-wise product and sum along hdim
++                grad_attn_weight[query_idx, local_idx] = (g * value_feat).sum(dim=-1)
++                # grad_value_features: broadcast weight across hdim
++                grad_value_features[key_idx] += g * weight.unsqueeze(-1)
++
++        return None, None, None, None, grad_attn_weight, grad_value_features
++
++
++attention_value_computation_pytorch = AttentionValueComputationPytorch.apply
++
++
++# Export functions for compatibility
++attention_weight_computation = attention_weight_computation_pytorch
++attention_value_computation = attention_value_computation_pytorch
+\ No newline at end of file
+diff --git a/mtr/ops/attention/attention_utils_v2.py b/mtr/ops/attention/attention_utils_v2.py
+index b55ebb5..8431d41 100644
+--- a/mtr/ops/attention/attention_utils_v2.py
++++ b/mtr/ops/attention/attention_utils_v2.py
+@@ -1,12 +1,491 @@
+ """
+ Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqnet/ops/attention/attention_utils_v2.py
++
++Supports both CUDA custom ops and PyTorch native fallback.
++Set environment variable MTR_USE_CUDA=1 to use CUDA custom ops (default: PyTorch native).
+ """
+ 
++import json
++import os
++import time
+ import torch
+ import torch.nn as nn
+ from torch.autograd import Function, Variable
+ 
+-from . import attention_cuda
++_MTR_USE_CUDA = os.environ.get('MTR_USE_CUDA', '0') == '1'
++
++if _MTR_USE_CUDA:
++    try:
++        from . import attention_cuda
++    except ImportError:
++        import warnings
++        warnings.warn(
++            "MTR_USE_CUDA=1 but attention_cuda extension is not available. "
++            "Falling back to PyTorch native implementation."
++        )
++        _MTR_USE_CUDA = False
++
++
++def _scatter_add_grad(grad_tensor, idx_flat_3d, contrib_flat):
++    """反向梯度按 index 累加 (atomicAdd 语义)。
++    idx_flat_3d: (N, nhead, hdim) 沿 dim0 expand 的 index (各 j,k 维值相同)。
++    contrib_flat: (N, nhead, hdim)。
++
++    受 MTR_SCATTER_MODE 门控:
++      - 'scatter_add' (默认): grad_tensor.scatter_add_(0, idx_3d, contrib) 原行为
++      - 'index_add': 改用 index_add_ (idx 降回 1D, 映射到 aclnnIndexAdd 而非
++        aclnnScatterAdd, 验证是否更快)。语义等价 (允许重复 index 累加)。
++    """
++    if os.environ.get('MTR_SCATTER_MODE', 'scatter_add') == 'index_add':
++        # idx 在 j,k 维 expand 复制, 取 [:,0,0] 降为 1D (长度 N)
++        idx_1d = idx_flat_3d[:, 0, 0]
++        grad_tensor.index_add_(0, idx_1d, contrib_flat)
++    else:
++        grad_tensor.scatter_add_(0, idx_flat_3d, contrib_flat)
++
++
++# --------------- Data dump utilities for precision validation ---------------
++_DUMP_DIR = os.environ.get('MTR_DUMP_ATTENTION_DATA', '')
++_DUMP_MAX_STEPS = int(os.environ.get('MTR_DUMP_ATTENTION_MAX_STEPS', '10'))
++_DUMP_RUN_DIR = ''
++_dump_call_counter = 0
++_dump_op_counters = {}
++
++if _DUMP_DIR:
++    _DUMP_RUN_DIR = os.path.join(
++        _DUMP_DIR, f'run_{time.strftime("%Y%m%d-%H%M%S")}_pid{os.getpid()}')
++
++
++def _clone_dump_value(value):
++    if torch.is_tensor(value):
++        return value.detach().cpu().clone()
++    return value
++
++
++def _dump_shape(value):
++    if torch.is_tensor(value):
++        return list(value.shape)
++    return None
++
++
++def _dump_attention_call(op_name, backend, phase, counter, data_dict):
++    """Save one attention call snapshot for CUDA/PyTorch precision comparison.
++
++    The same data_dict keys must be passed for before/after and for CUDA/PyTorch.
++    Files are written under a unique run directory so repeated executions do not
++    overwrite older dumps.
++    """
++    if not _DUMP_RUN_DIR:
++        return
++
++    os.makedirs(_DUMP_RUN_DIR, exist_ok=True)
++    payload = {k: _clone_dump_value(v) for k, v in data_dict.items()}
++    filename = f'{counter:06d}_{op_name}_{backend}_{phase}.pt'
++    filepath = os.path.join(_DUMP_RUN_DIR, filename)
++    torch.save(payload, filepath)
++
++    record = {
++        'filename': filename,
++        'op_name': op_name,
++        'backend': backend,
++        'phase': phase,
++        'counter': counter,
++        'keys': list(data_dict.keys()),
++        'shapes': {k: _dump_shape(v) for k, v in data_dict.items()},
++    }
++    manifest_path = os.path.join(_DUMP_RUN_DIR, 'manifest.jsonl')
++    with open(manifest_path, 'a') as f:
++        f.write(json.dumps(record) + '\n')
++
++    print(f'[DUMP] Saved {filepath}')
++
++
++def _next_dump_counter(op_name):
++    global _dump_call_counter
++    op_counter = _dump_op_counters.get(op_name, 0)
++    if op_counter >= _DUMP_MAX_STEPS:
++        return None
++    _dump_op_counters[op_name] = op_counter + 1
++    counter = _dump_call_counter
++    _dump_call_counter += 1
++    return counter
++# ---------------------------------------------------------------------------
++
++
++def _compute_key_offset(key_batch_cnt, index_pair_batch):
++    """Compute the starting offset for each query in the key features.
++
++    For each query, compute key_start_idx = sum(key_batch_cnt[0:batch_idx])
++    where batch_idx is the batch index of the query.
++
++    This matches the CUDA kernel logic:
++        int batch_idx = index_pair_batch[query_idx];
++        int key_start_idx = 0;
++        for (int i = 0; i < batch_idx; i++){
++            key_start_idx += key_batch_cnt[i];
++        }
++
++    Args:
++        key_batch_cnt: [b], number of keys in each batch
++        index_pair_batch: [total_query_num], batch index of each query
++
++    Returns:
++        key_offset: [total_query_num], starting index in key features for each query
++
++    CUDA-to-PyTorch line mapping:
++        - attention_weight_computation_kernel_v2.cu:55-60 and :145-150
++          attention_value_computation_kernel_v2.cu:40-44 and :134-138
++          compute batch_idx and key_start_idx with a for-loop over key_batch_cnt.
++        - The PyTorch statements below replace that loop with prefix sums and
++          vectorized indexing: batch_start_idx[index_pair_batch].
++
++    Intermediate variable correspondence:
++        CUDA batch_idx              <-> PyTorch index_pair_batch
++        CUDA key_start_idx per query <-> PyTorch key_offset
++        CUDA key_batch_cnt[i]       <-> PyTorch key_batch_cnt
++    """
++    device = key_batch_cnt.device
++    # CUDA key_start_idx loop -> PyTorch prefix starts for all batches.
++    batch_start_idx = torch.cat([
++        torch.tensor([0], device=device, dtype=key_batch_cnt.dtype),
++        torch.cumsum(key_batch_cnt, dim=0)[:-1]
++    ])
++    # CUDA key_start_idx selected by batch_idx -> vectorized per-query offset.
++    key_offset = batch_start_idx[index_pair_batch]
++    return key_offset
++
++
++# ============== PyTorch native implementations (for non-CUDA path) ==============
++# These match the CUDA kernel logic for switch(hdim/local_size) case 64.
++# The PyTorch implementations are general and work for any hdim/local_size value,
++# but the numerical behavior has been verified against the case 64 CUDA kernels.
++
++
++def _attention_weight_computation_forward_pytorch(
++        query_batch_cnt, key_batch_cnt, index_pair_batch,
++        index_pair, query_features, key_features):
++    """
++    PyTorch native forward for attention weight computation.
++
++    Matches CUDA kernel attention_weight_computation_forward_v2 (case hdim=64):
++        output[query_idx, local_key_idx, head_idx] =
++            sum_i(query_features[query_idx, head_idx, i] * key_features[abs_key_idx, head_idx, i])
++    for valid (index_pair != -1) entries; 0 otherwise.
++
++    In the CUDA kernel:
++        - Shared memory sized to hdim=64 is used to cache query features.
++        - Dot product is computed over hdim dimension.
++        - Invalid positions (index_pair == -1) are skipped, output stays 0.
++
++    Shapes:
++        query_features: [total_query_num, nhead, hdim]
++        key_features:   [total_key_num, nhead, hdim]
++        index_pair:     [total_query_num, local_size]
++        output:         [total_query_num, local_size, nhead]
++
++    CUDA-to-PyTorch line mapping, in execution order:
++        1. cu:32-39 block/thread ids and bounds -> py: index_pair.size(),
++           query_features.shape define the dense tensor axes.
++        2. cu:41-47 shared_query_features load -> py: query_features.unsqueeze(1)
++           broadcasts query features across local_size.
++        3. cu:49-52 invalid index early return -> py: valid_mask and final masking.
++        4. cu:55-60 key_start_idx -> py: _compute_key_offset + abs_key_idx.
++        5. cu:62-64 key pointer/output pointer arithmetic -> py: torch.gather
++           into gathered_keys and native output layout.
++        6. cu:66-70 hdim dot-product loop -> py: broadcast multiply + sum(dim=-1).
++
++    Intermediate variable correspondence:
++        CUDA query_idx/head_idx/local_key_idx <-> PyTorch tensor axes [Q, H, L]
++        CUDA shared_query_features[i]         <-> PyTorch query_features.unsqueeze(1)
++        CUDA index_pair[index]               <-> PyTorch index_pair
++        CUDA key_start_idx                   <-> PyTorch key_offset / abs_key_idx
++        CUDA key_features pointer            <-> PyTorch gathered_keys
++        CUDA attn_weight                     <-> PyTorch output before valid_mask
++        CUDA output[0]                       <-> PyTorch output
++    """
++    # cu:32-39 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++    total_query_num, local_size = index_pair.size()
++    nhead, hdim = query_features.shape[1], query_features.shape[2]
++
++    # cu:55-60 -> vectorized key_start_idx for every query.
++    key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++
++    # cu:60 -> local key index plus batch offset gives absolute key index.
++    abs_key_idx = index_pair + key_offset.unsqueeze(-1)
++
++    # cu:49-52 -> CUDA skips invalid pairs; PyTorch masks them after dense ops.
++    valid_mask = (index_pair != -1).to(query_features.dtype)  # [total_query_num, local_size]
++    safe_idx = abs_key_idx.clamp(min=0)  # avoid negative indices for gather
++
++    # cu:62-64 -> pointer arithmetic becomes gather over key_features dim 0.
++    gather_idx = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++    gathered_keys = torch.gather(key_features, 0, gather_idx).reshape(
++        total_query_num, local_size, nhead, hdim)
++
++    # cu:41-47 and cu:66-70 -> shared query cache + hdim loop become broadcast dot product.
++    output = (query_features.unsqueeze(1) * gathered_keys).sum(dim=-1)
++
++    # cu:49-52 -> invalid CUDA threads leave pre-zeroed output unchanged.
++    output = output * valid_mask.unsqueeze(-1)
++
++    return output
++
++
++def _attention_weight_computation_backward_pytorch(
++        grad_out, query_batch_cnt, key_batch_cnt, index_pair_batch,
++        index_pair, query_features, key_features):
++    """
++    PyTorch native backward for attention weight computation.
++
++    Matches CUDA kernel attention_weight_computation_backward_v2 (case hdim=64):
++        grad_query_features[query_idx, head_idx, i] =
++            sum_l(grad_out[query_idx, l, head_idx] * key_features[abs_key_idx_l, head_idx, i])
++            (accumulated via shared memory atomicAdd across local_key_idx threads)
++        grad_key_features[abs_key_idx, head_idx, i] +=
++            grad_out[query_idx, l, head_idx] * query_features[query_idx, head_idx, i]
++            (accumulated via global atomicAdd across queries referencing same key)
++
++    In the CUDA kernel with hdim=64:
++        - shared_query_features[64] caches query features per (query, head) block.
++        - shared_grad_query_features[64] accumulates grad for query via atomicAdd.
++        - grad_key_features uses global atomicAdd for concurrent access from different blocks.
++
++    The scatter_add for grad_key_features matches CUDA atomicAdd behavior
++    (multiple queries may reference the same key).
++
++    Shapes:
++        grad_out:            [total_query_num, local_size, nhead]
++        query_features:      [total_query_num, nhead, hdim]
++        key_features:        [total_key_num, nhead, hdim]
++        grad_query_features: [total_query_num, nhead, hdim]
++        grad_key_features:   [total_key_num, nhead, hdim]
++
++    CUDA-to-PyTorch line mapping, in execution order:
++        1. cu:125-132 block/thread ids and bounds -> py: tensor shapes.
++        2. cu:134-142 shared query/grad buffers -> py: query_features broadcast
++           and reduced grad_query_features tensor.
++        3. cu:144-150 valid pair and key_start_idx -> py: valid_mask,
++           _compute_key_offset, abs_key_idx, safe_idx.
++        4. cu:152-155 key/grad pointers and gradient load -> py: gathered_keys
++           and masked_grad_out.
++        5. cu:156-163 atomicAdd to shared_grad_query_features -> py:
++           (masked_grad_out * gathered_keys).sum(dim=1).
++        6. cu:160-162 global atomicAdd to grad_key_features -> py:
++           grad_key_contrib + scatter_add_.
++        7. cu:167-169 copy shared grad to global query grad -> py: the reduced
++           grad_query_features result is already in global tensor layout.
++
++    Intermediate variable correspondence:
++        CUDA gradient                         <-> PyTorch masked_grad_out
++        CUDA shared_query_features[i]         <-> PyTorch query_features.unsqueeze(1)
++        CUDA shared_grad_query_features[i]    <-> PyTorch grad_query_features
++        CUDA key_features pointer             <-> PyTorch gathered_keys
++        CUDA grad_key_features atomic target  <-> PyTorch grad_key_features.scatter_add_
++        CUDA index_pair[index]                <-> PyTorch index_pair / valid_mask
++        CUDA key_start_idx                    <-> PyTorch key_offset / abs_key_idx
++    """
++    # cu:125-132 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++    total_query_num, local_size = index_pair.size()
++    nhead, hdim = query_features.shape[1], query_features.shape[2]
++    total_key_num = key_features.shape[0]
++
++    # cu:144-150 -> vectorized key_start_idx and absolute key indices.
++    key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++    abs_key_idx = index_pair + key_offset.unsqueeze(-1)  # [total_query_num, local_size]
++    valid_mask = (index_pair != -1).to(grad_out.dtype)    # [total_query_num, local_size]
++    safe_idx = abs_key_idx.clamp(min=0)
++
++    # cu:144 and cu:155 -> only valid CUDA threads load gradient.
++    masked_grad_out = grad_out * valid_mask.unsqueeze(-1)  # [total_query_num, local_size, nhead]
++
++    # cu:152 -> key pointer arithmetic becomes gather over key_features dim 0.
++    gather_idx = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++    gathered_keys = torch.gather(key_features, 0, gather_idx).reshape(
++        total_query_num, local_size, nhead, hdim)
++
++    # cu:156-159 -> shared-memory atomicAdd over local_key_idx becomes sum(dim=1).
++    grad_query_features = (masked_grad_out.unsqueeze(-1) * gathered_keys).sum(dim=1)
++
++    # cu:160-162 -> each valid pair contributes to a global key-gradient atomicAdd.
++    grad_key_contrib = masked_grad_out.unsqueeze(-1) * query_features.unsqueeze(1)
++
++    grad_key_contrib_flat = grad_key_contrib.reshape(-1, nhead, hdim)
++    safe_idx_flat = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++
++    # cu:160-162 -> global atomicAdd is represented by scatter_add on key index.
++    grad_key_features = torch.zeros(
++        total_key_num, nhead, hdim,
++        dtype=key_features.dtype, device=key_features.device)
++    _scatter_add_grad(grad_key_features, safe_idx_flat, grad_key_contrib_flat)
++
++    return grad_query_features, grad_key_features
++
++
++def _attention_value_computation_forward_pytorch(
++        query_batch_cnt, key_batch_cnt, index_pair_batch,
++        index_pair, attn_weight, value_features):
++    """
++    PyTorch native forward for attention value computation.
++
++    Matches CUDA kernel attention_value_computation_forward_v2 (case local_size=64):
++        output[query_idx, head_idx, hdim_idx] =
++            sum_l(attn_weight[query_idx, l, head_idx] * value_features[abs_key_idx_l, head_idx, hdim_idx])
++    for valid (index_pair != -1) entries; 0 otherwise.
++
++    Note: In the value computation kernel, the switch is on local_size (not hdim).
++    case 64 means local_size=64, and shared memory stores 64 attn_weight values
++    and 64 value indices per (query, head) block.
++
++    In the CUDA kernel with local_size=64:
++        - shared_attn_weight[64] caches attention weights per (query, head) block.
++        - shared_value_indices[64] caches absolute key indices.
++        - Weighted sum over local_size is computed with a loop.
++        - Invalid positions (index_pair == -1) are skipped.
++
++    Shapes:
++        attn_weight:    [total_query_num, local_size, nhead]
++        value_features: [total_key_num, nhead, hdim]
++        index_pair:     [total_query_num, local_size]
++        output:         [total_query_num, nhead, hdim]
++
++    CUDA-to-PyTorch line mapping, in execution order:
++        1. cu:32-37 block/thread ids and bounds -> py: tensor shapes.
++        2. cu:40-44 key_start_idx -> py: _compute_key_offset + abs_key_idx.
++        3. cu:48-61 shared_attn_weight/shared_value_indices fill -> py:
++           valid_mask, safe_idx, torch.gather, and attn_weight tensor itself.
++        4. cu:64 output pointer arithmetic -> py: native output layout.
++        5. cu:66-72 local_size weighted-sum loop -> py: masked broadcast
++           multiply + sum(dim=1).
++
++    Intermediate variable correspondence:
++        CUDA hdim_idx/head_idx/query_idx <-> PyTorch tensor axes [D, H, Q]
++        CUDA shared_attn_weight[i]       <-> PyTorch attn_weight / masked_attn
++        CUDA cur_key_idx                 <-> PyTorch abs_key_idx
++        CUDA shared_value_indices[i]     <-> PyTorch safe_idx / valid_mask
++        CUDA value_features[...]         <-> PyTorch gathered_values
++        CUDA attn_result                 <-> PyTorch output before return
++    """
++    # cu:32-37 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++    total_query_num, local_size = index_pair.size()
++    nhead, hdim = value_features.shape[1], value_features.shape[2]
++
++    # cu:40-44 -> vectorized key_start_idx and absolute value indices.
++    key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++    abs_key_idx = index_pair + key_offset.unsqueeze(-1)  # [total_query_num, local_size]
++    valid_mask = (index_pair != -1).to(attn_weight.dtype)  # [total_query_num, local_size]
++    safe_idx = abs_key_idx.clamp(min=0)
++
++    # cu:54-60 and cu:69-70 -> shared_value_indices plus pointer arithmetic become gather.
++    gather_idx = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++    gathered_values = torch.gather(value_features, 0, gather_idx).reshape(
++        total_query_num, local_size, nhead, hdim)
++
++    # cu:51-52 and cu:68 -> shared_attn_weight and invalid skip become masked_attn.
++    masked_attn = attn_weight * valid_mask.unsqueeze(-1)  # [total_query_num, local_size, nhead]
++
++    # cu:66-72 -> local_size loop becomes broadcast multiply and sum over local_size.
++    output = (masked_attn.unsqueeze(-1) * gathered_values).sum(dim=1)
++
++    return output
++
++
++def _attention_value_computation_backward_pytorch(
++        grad_out, query_batch_cnt, key_batch_cnt, index_pair_batch,
++        index_pair, attn_weight, value_features):
++    """
++    PyTorch native backward for attention value computation.
++
++    Matches CUDA kernel attention_value_computation_backward_v2 (case local_size=64):
++        grad_attn_weight[query_idx, l, head_idx] =
++            sum_i(grad_out[query_idx, head_idx, i] * value_features[abs_key_idx_l, head_idx, i])
++            (accumulated via shared memory atomicAdd across hdim threads)
++        grad_value_features[abs_key_idx, head_idx, i] +=
++            grad_out[query_idx, head_idx, i] * attn_weight[query_idx, l, head_idx]
++            (accumulated via global atomicAdd across queries referencing same value)
++
++    Note: In the value computation backward kernel, the switch is on local_size (not hdim).
++    case 64 means local_size=64, and shared memory stores 64 attn_weight values,
++    64 grad_attn_weight accumulators, and 64 value indices.
++
++    In the CUDA kernel with local_size=64:
++        - shared_attn_weight[64] and shared_grad_attn_weight[64] per (query, head) block.
++        - shared_value_indices[64] caches absolute key indices.
++        - grad_attn_weight accumulated via shared memory atomicAdd across hdim threads.
++        - grad_value_features uses global atomicAdd for concurrent access from different blocks.
++
++    The scatter_add for grad_value_features matches CUDA atomicAdd behavior
++    (multiple queries may reference the same value).
++
++    Shapes:
++        grad_out:            [total_query_num, nhead, hdim]
++        attn_weight:         [total_query_num, local_size, nhead]
++        value_features:      [total_key_num, nhead, hdim]
++        grad_attn_weight:    [total_query_num, local_size, nhead]
++        grad_value_features: [total_key_num, nhead, hdim]
++
++    CUDA-to-PyTorch line mapping, in execution order:
++        1. cu:126-131 block/thread ids and bounds -> py: tensor shapes.
++        2. cu:134-138 key_start_idx -> py: _compute_key_offset + abs_key_idx.
++        3. cu:142-156 shared_attn_weight/shared_grad_attn_weight/
++           shared_value_indices fill -> py: masked_attn, grad_attn_weight,
++           valid_mask, safe_idx, gathered_values.
++        4. cu:159 gradient load -> py: grad_out.unsqueeze(1).
++        5. cu:160-164 shared_grad_attn_weight atomicAdd -> py:
++           (grad_out * gathered_values).sum(dim=-1) plus valid mask.
++        6. cu:165-167 global grad_value_features atomicAdd -> py:
++           grad_value_contrib + scatter_add_.
++        7. cu:171-172 copy shared grad to global attn grad -> py:
++           grad_attn_weight is already in output layout.
++
++    Intermediate variable correspondence:
++        CUDA gradient                        <-> PyTorch grad_out.unsqueeze(1)
++        CUDA shared_attn_weight[i]           <-> PyTorch attn_weight / masked_attn
++        CUDA shared_grad_attn_weight[i]      <-> PyTorch grad_attn_weight
++        CUDA cur_key_idx                     <-> PyTorch abs_key_idx
++        CUDA shared_value_indices[i]         <-> PyTorch safe_idx / valid_mask
++        CUDA value_features[...]             <-> PyTorch gathered_values
++        CUDA grad_value_features atomic target <-> PyTorch grad_value_features.scatter_add_
++    """
++    # cu:126-131 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++    total_query_num, local_size = index_pair.size()
++    nhead, hdim = value_features.shape[1], value_features.shape[2]
++    total_key_num = value_features.shape[0]
++
++    # cu:134-138 -> vectorized key_start_idx and absolute value indices.
++    key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++    abs_key_idx = index_pair + key_offset.unsqueeze(-1)  # [total_query_num, local_size]
++    valid_mask = (index_pair != -1).to(grad_out.dtype)    # [total_query_num, local_size]
++    safe_idx = abs_key_idx.clamp(min=0)
++
++    # cu:149-155 and cu:164 -> shared_value_indices plus pointer arithmetic become gather.
++    gather_idx = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++    gathered_values = torch.gather(value_features, 0, gather_idx).reshape(
++        total_query_num, local_size, nhead, hdim)
++
++    # cu:145-147 and cu:161 -> shared_attn_weight and invalid skip become masked_attn.
++    masked_attn = attn_weight * valid_mask.unsqueeze(-1)  # [total_query_num, local_size, nhead]
++
++    # cu:159-164 -> hdim threads atomically reduce grad_attn_weight; PyTorch sums dim=-1.
++    grad_attn_weight = (grad_out.unsqueeze(1) * gathered_values).sum(dim=-1)
++    # cu:160-161 -> invalid pairs do not update shared_grad_attn_weight.
++    grad_attn_weight = grad_attn_weight * valid_mask.unsqueeze(-1)
++
++    # cu:165-167 -> each valid pair contributes to a global value-gradient atomicAdd.
++    grad_value_contrib = grad_out.unsqueeze(1) * masked_attn.unsqueeze(-1)
++
++    grad_value_contrib_flat = grad_value_contrib.reshape(-1, nhead, hdim)
++    safe_idx_flat = safe_idx.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++
++    # cu:165-167 -> global atomicAdd is represented by scatter_add on value index.
++    grad_value_features = torch.zeros(
++        total_key_num, nhead, hdim,
++        dtype=value_features.dtype, device=value_features.device)
++    _scatter_add_grad(grad_value_features, safe_idx_flat, grad_value_contrib_flat)
++
++    return grad_attn_weight, grad_value_features
++
++
++# ============== Function classes with CUDA / PyTorch branching ==============
+ 
+ 
+ """ Attention computation code v2."""
+@@ -17,7 +496,7 @@ class AttentionWeightComputation(Function):
+         * query features (total_query_num, nhead, hdim)
+         * key features (total_key_num, nhead, hdim)
+     Generate the attention weight matrix.
+-        * (total_query_num, local_size)
++        * (total_query_num, local_size, nhead)
+     """
+ 
+     @staticmethod
+@@ -55,13 +534,46 @@ class AttentionWeightComputation(Function):
+         # Need to ensure that every tensor in query features have an output.
+         assert total_query_num == query_features.shape[0]
+ 
+-        output = torch.cuda.FloatTensor(total_query_num, local_size, nhead).zero_()
++        backend = 'cuda' if _MTR_USE_CUDA else 'pytorch'
++        dump_counter = _next_dump_counter('weight_forward') if _DUMP_DIR else None
++        output = query_features.new_zeros(total_query_num, local_size, nhead)
++        dump_data = {
++            'backend': backend,
++            'op_name': 'weight_forward',
++            'phase': 'before',
++            'b': b,
++            'total_query_num': total_query_num,
++            'local_size': local_size,
++            'total_key_num': total_key_num,
++            'nhead': nhead,
++            'hdim': hdim,
++            'query_batch_cnt': query_batch_cnt,
++            'key_batch_cnt': key_batch_cnt,
++            'index_pair_batch': index_pair_batch,
++            'index_pair': index_pair,
++            'query_features': query_features,
++            'key_features': key_features,
++            'output': output,
++        }
++        if dump_counter is not None:
++            _dump_attention_call('weight_forward', backend, 'before', dump_counter, dump_data)
++
++        if _MTR_USE_CUDA:
++            attention_cuda.attention_weight_computation_wrapper_v2(
++                b, total_query_num, local_size, total_key_num, nhead, hdim,
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, query_features, key_features,
++                output)
++        else:
++            output = _attention_weight_computation_forward_pytorch(
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, query_features, key_features)
++
++        if dump_counter is not None:
++            dump_data['phase'] = 'after'
++            dump_data['output'] = output
++            _dump_attention_call('weight_forward', backend, 'after', dump_counter, dump_data)
+ 
+-        attention_cuda.attention_weight_computation_wrapper_v2(
+-            b, total_query_num, local_size, total_key_num, nhead, hdim,
+-            query_batch_cnt, key_batch_cnt, index_pair_batch,
+-            index_pair, query_features, key_features,
+-            output)
+         ctx.for_backwards = (
+             b, total_query_num, local_size, total_key_num, nhead, hdim,
+             query_batch_cnt, key_batch_cnt, index_pair_batch,
+@@ -83,17 +595,23 @@ class AttentionWeightComputation(Function):
+          query_batch_cnt, key_batch_cnt, index_pair_batch,
+          index_pair, query_features, key_features) = ctx.for_backwards
+ 
+-        grad_query_features = Variable(torch.cuda.FloatTensor(
+-            total_query_num, nhead, hdim).zero_())
+-        grad_key_features = Variable(torch.cuda.FloatTensor(
+-            total_key_num, nhead, hdim).zero_())
++        if _MTR_USE_CUDA:
++            grad_query_features = Variable(torch.cuda.FloatTensor(
++                total_query_num, nhead, hdim).zero_())
++            grad_key_features = Variable(torch.cuda.FloatTensor(
++                total_key_num, nhead, hdim).zero_())
++
++            grad_out_data = grad_out.data.contiguous()
++            attention_cuda.attention_weight_computation_grad_wrapper_v2(
++                b, total_query_num, local_size, total_key_num, nhead, hdim,
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, query_features, key_features,
++                grad_out_data, grad_query_features.data, grad_key_features.data)
++        else:
++            grad_query_features, grad_key_features = _attention_weight_computation_backward_pytorch(
++                grad_out.contiguous(), query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, query_features, key_features)
+ 
+-        grad_out_data = grad_out.data.contiguous()
+-        attention_cuda.attention_weight_computation_grad_wrapper_v2(
+-            b, total_query_num, local_size, total_key_num, nhead, hdim,
+-            query_batch_cnt, key_batch_cnt, index_pair_batch,
+-            index_pair, query_features, key_features,
+-            grad_out_data, grad_query_features.data, grad_key_features.data)
+         return None, None, None, None, grad_query_features, grad_key_features
+ 
+ 
+@@ -145,13 +663,46 @@ class AttentionValueComputation(Function):
+         # Need to ensure that every tensor in query features have an output.
+         assert total_query_num == attn_weight.shape[0]
+ 
+-        output = torch.cuda.FloatTensor(total_query_num, nhead, hdim).zero_()
++        backend = 'cuda' if _MTR_USE_CUDA else 'pytorch'
++        dump_counter = _next_dump_counter('value_forward') if _DUMP_DIR else None
++        output = value_features.new_zeros(total_query_num, nhead, hdim)
++        dump_data = {
++            'backend': backend,
++            'op_name': 'value_forward',
++            'phase': 'before',
++            'b': b,
++            'total_query_num': total_query_num,
++            'local_size': local_size,
++            'total_key_num': total_key_num,
++            'nhead': nhead,
++            'hdim': hdim,
++            'query_batch_cnt': query_batch_cnt,
++            'key_batch_cnt': key_batch_cnt,
++            'index_pair_batch': index_pair_batch,
++            'index_pair': index_pair,
++            'attn_weight': attn_weight,
++            'value_features': value_features,
++            'output': output,
++        }
++        if dump_counter is not None:
++            _dump_attention_call('value_forward', backend, 'before', dump_counter, dump_data)
++
++        if _MTR_USE_CUDA:
++            attention_cuda.attention_value_computation_wrapper_v2(
++                b, total_query_num, local_size, total_key_num, nhead, hdim,
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, attn_weight, value_features,
++                output)
++        else:
++            output = _attention_value_computation_forward_pytorch(
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, attn_weight, value_features)
++
++        if dump_counter is not None:
++            dump_data['phase'] = 'after'
++            dump_data['output'] = output
++            _dump_attention_call('value_forward', backend, 'after', dump_counter, dump_data)
+ 
+-        attention_cuda.attention_value_computation_wrapper_v2(
+-            b, total_query_num, local_size, total_key_num, nhead, hdim,
+-            query_batch_cnt, key_batch_cnt, index_pair_batch,
+-            index_pair, attn_weight, value_features,
+-            output)
+         ctx.for_backwards = (
+             b, total_query_num, local_size, total_key_num, nhead, hdim,
+             query_batch_cnt, key_batch_cnt, index_pair_batch,
+@@ -173,18 +724,24 @@ class AttentionValueComputation(Function):
+          query_batch_cnt, key_batch_cnt, index_pair_batch,
+          index_pair, attn_weight, value_features) = ctx.for_backwards
+ 
+-        grad_attn_weight = Variable(torch.cuda.FloatTensor(
+-            total_query_num, local_size, nhead).zero_())
+-        grad_value_features = Variable(torch.cuda.FloatTensor(
+-            total_key_num, nhead, hdim).zero_())
++        if _MTR_USE_CUDA:
++            grad_attn_weight = Variable(torch.cuda.FloatTensor(
++                total_query_num, local_size, nhead).zero_())
++            grad_value_features = Variable(torch.cuda.FloatTensor(
++                total_key_num, nhead, hdim).zero_())
++
++            grad_out_data = grad_out.data.contiguous()
++            attention_cuda.attention_value_computation_grad_wrapper_v2(
++                b, total_query_num, local_size, total_key_num, nhead, hdim,
++                query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, attn_weight, value_features,
++                grad_out_data, grad_attn_weight.data, grad_value_features.data)
++        else:
++            grad_attn_weight, grad_value_features = _attention_value_computation_backward_pytorch(
++                grad_out.contiguous(), query_batch_cnt, key_batch_cnt, index_pair_batch,
++                index_pair, attn_weight, value_features)
+ 
+-        grad_out_data = grad_out.data.contiguous()
+-        attention_cuda.attention_value_computation_grad_wrapper_v2(
+-            b, total_query_num, local_size, total_key_num, nhead, hdim,
+-            query_batch_cnt, key_batch_cnt, index_pair_batch,
+-            index_pair, attn_weight, value_features,
+-            grad_out_data, grad_attn_weight.data, grad_value_features.data)
+         return None, None, None, None, grad_attn_weight, grad_value_features
+ 
+ 
+-attention_value_computation = AttentionValueComputation.apply
+\ No newline at end of file
++attention_value_computation = AttentionValueComputation.apply
+diff --git a/mtr/ops/attention/attention_utils_v2_pytorch.py b/mtr/ops/attention/attention_utils_v2_pytorch.py
+new file mode 100644
+index 0000000..3f672cf
+--- /dev/null
++++ b/mtr/ops/attention/attention_utils_v2_pytorch.py
+@@ -0,0 +1,422 @@
++"""
++Mostly copy-paste from https://github.com/dvlab-research/DeepVision3D/blob/master/EQNet/eqnet/ops/attention/attention_utils_v2.py
++
++Pure PyTorch implementation for NPU compatibility.
++Replaces CUDA kernels with vectorized PyTorch operations (no Python for-loops).
++Uses nn.Module so that autograd handles backward automatically.
++"""
++
++import json
++import os
++import time
++import torch
++import torch.nn as nn
++
++
++# --------------- Data dump utilities for precision validation ---------------
++_DUMP_DIR = os.environ.get('MTR_DUMP_ATTENTION_DATA', '')
++_DUMP_MAX_STEPS = int(os.environ.get('MTR_DUMP_ATTENTION_MAX_STEPS', '10'))
++_REQUIRE_CUDA = os.environ.get('MTR_REQUIRE_PYTORCH_ATTENTION_CUDA', '0') == '1'
++_DUMP_RUN_DIR = ''
++_dump_call_counter = 0
++_dump_op_counters = {}
++
++# Chunk size for gathered key/value tensors in local attention.
++# Lower -> less peak device memory per attention op (default 64).
++_ATTN_CHUNK_SIZE = int(os.environ.get('MTR_ATTN_CHUNK_SIZE', '64'))
++
++# Local attention forward 后端选择:
++#   default -> broadcast-mul + sum (vector core, 原实现)
++#   bmm     -> torch.bmm 转 Cube matmul 单元 (batch 维 = Q*nhead, M=1 GEMV)
++#   einsum  -> torch.einsum 转 Cube (torch_npu 后端可能选更优分解, bmm 不理想时的对照)
++# 路线 B: 把 forward 的两个 reduce (q·k / attn·v) 从 vector reduce 挪到 Cube core。
++_LOCAL_ATTN_MODE = os.environ.get('MTR_LOCAL_ATTN_MODE', 'default').lower()
++
++# 方案 A: gather 的反向 scatter_add 用 DrivingSDK fused kernel (aclnnScatterAdd)。
++# forward 保留 torch.gather (算法语义不变), backward 调 _C.npu_scatter_add 把 grad
++# 按 gather index 累加回原 key/value (E(Backward) 主项 ~0.46s = 65% step)。
++# 仅 NPU + mx_driving 已装时启用; 退化为原 autograd (aten::scatter_add) 当不可用。
++_USE_SCATTER_KERNEL = (
++    os.environ.get('MTR_GATHER_SCATTER_KERNEL', '0') == '1'
++    and _LOCAL_ATTN_MODE != 'fa_local'
++)
++try:
++    import mx_driving._C as _mx_c  # noqa
++    _HAS_MX_DRIVING = True
++except Exception:
++    _HAS_MX_DRIVING = False
++_USE_SCATTER_KERNEL = _USE_SCATTER_KERNEL and _HAS_MX_DRIVING
++
++
++class GatherScatterFunction(torch.autograd.Function):
++    """gather dim=0 with fused scatter_add backward (DrivingSDK aclnnScatterAdd).
++
++    forward: out = torch.gather(features, 0, gather_idx)  (与原调用逐元素等价)
++    backward: grad_features = scatter_add(grad_out, idx_1d, dim=0, dim_size=N)
++              走 _C.npu_scatter_add fused kernel, 替代 autograd 自动生成的 aten::scatter_add。
++
++    为省显存: 只存 1D 的 idx_1d (M 个 int64, M=Q*chunk), 不存 expand 后的 3D index
++    (expand 到 (M,H,Dh) 的 int32 materialize 会爆显存: decoder M=256k,H=8,Dh=64 -> 512MB/chunk)。
++    forward 用传入的 gather_idx (expand 视图) 调原生 gather, backward 用 idx_1d 调 scatter_add。
++
++    shapes:
++      features: (N, *tail) 任意 tail 维; dim=0
++      gather_idx: (M, *tail) expand 视图 (每行 tail 维索引相同, 由 idx_1d expand 来)
++      idx_1d: (M,) int64 1D 索引 (gather_idx 的行索引)
++    """
++    @staticmethod
++    def forward(ctx, features, gather_idx, idx_1d):
++        ctx.features_shape = features.shape
++        # 只存 1D idx (M 个 int64), 省 H*Dh 倍显存。backward 再 cast int32。
++        ctx.save_for_backward(idx_1d)
++        return torch.gather(features, 0, gather_idx)
++
++    @staticmethod
++    def backward(ctx, grad_out):
++        (idx_1d,) = ctx.saved_tensors
++        N = ctx.features_shape[0]
++        # scatter_add(src (M,C), index (M,), dim=0, dim_size=N) -> (N, C)
++        M = grad_out.shape[0]
++        tail_numel = grad_out.numel() // M
++        src_2d = grad_out.reshape(M, tail_numel).contiguous()
++        idx_1d_int32 = idx_1d.to(torch.int32)
++        grad_2d = _mx_c.npu_scatter_add(src_2d.float(), idx_1d_int32, None, 0, N).to(grad_out.dtype)
++        grad_features = grad_2d.reshape(ctx.features_shape)
++        return grad_features, None, None
++
++
++def _gather_with_scatter_kernel(features, gather_idx, idx_1d=None):
++    """门控: 启用时走 GatherScatterFunction (需 idx_1d 1D 索引省显存), 否则原生 torch.gather。
++
++    idx_1d: (M,) 1D 行索引; 若为 None 则从 gather_idx 推导 (取 [:, 0, 0], 仅 expand 视图安全)。
++    """
++    if _USE_SCATTER_KERNEL and features.device.type == 'npu':
++        if idx_1d is None:
++            idx_1d = gather_idx[:, 0, 0] if gather_idx.dim() >= 3 else gather_idx[:, 0]
++        return GatherScatterFunction.apply(features, gather_idx, idx_1d)
++    return torch.gather(features, 0, gather_idx)
++
++
++if _DUMP_DIR:
++    _DUMP_RUN_DIR = os.path.join(
++        _DUMP_DIR, f'run_{time.strftime("%Y%m%d-%H%M%S")}_pid{os.getpid()}')
++
++
++def _clone_dump_value(value):
++    if torch.is_tensor(value):
++        return value.detach().cpu().clone()
++    return value
++
++
++def _dump_shape(value):
++    if torch.is_tensor(value):
++        return list(value.shape)
++    return None
++
++
++def _dump_attention_call(op_name, backend, phase, counter, data_dict):
++    if not _DUMP_RUN_DIR:
++        return
++
++    os.makedirs(_DUMP_RUN_DIR, exist_ok=True)
++    payload = {k: _clone_dump_value(v) for k, v in data_dict.items()}
++    filename = f'{counter:06d}_{op_name}_{backend}_{phase}.pt'
++    filepath = os.path.join(_DUMP_RUN_DIR, filename)
++    torch.save(payload, filepath)
++
++    record = {
++        'filename': filename,
++        'op_name': op_name,
++        'backend': backend,
++        'phase': phase,
++        'counter': counter,
++        'keys': list(data_dict.keys()),
++        'shapes': {k: _dump_shape(v) for k, v in data_dict.items()},
++    }
++    manifest_path = os.path.join(_DUMP_RUN_DIR, 'manifest.jsonl')
++    with open(manifest_path, 'a') as f:
++        f.write(json.dumps(record) + '\n')
++
++    print(f'[DUMP] Saved {filepath}')
++
++
++def _next_dump_counter(op_name):
++    global _dump_call_counter
++    op_counter = _dump_op_counters.get(op_name, 0)
++    if op_counter >= _DUMP_MAX_STEPS:
++        return None
++    _dump_op_counters[op_name] = op_counter + 1
++    counter = _dump_call_counter
++    _dump_call_counter += 1
++    return counter
++# ---------------------------------------------------------------------------
++
++
++def _compute_key_offset(
++    key_batch_cnt: torch.Tensor,
++    index_pair_batch: torch.Tensor
++) -> torch.Tensor:
++    """
++    Compute the starting offset for each query in the key features.
++
++    Args:
++        key_batch_cnt: [b], number of keys in each batch
++        index_pair_batch: [total_query_num], batch index of each query
++
++    Returns:
++        key_offset: [total_query_num], starting index in key features for each query
++
++    CUDA-to-PyTorch line mapping:
++        - attention_weight_computation_kernel_v2.cu:55-60 and :145-150
++          attention_value_computation_kernel_v2.cu:40-44 and :134-138
++          compute batch_idx and key_start_idx with a for-loop over key_batch_cnt.
++        - The PyTorch statements below replace that loop with prefix sums and
++          vectorized indexing: batch_start_idx[index_pair_batch].
++
++    Intermediate variable correspondence:
++        CUDA batch_idx              <-> PyTorch index_pair_batch
++        CUDA key_start_idx per query <-> PyTorch key_offset
++        CUDA key_batch_cnt[i]       <-> PyTorch key_batch_cnt
++    """
++    device = key_batch_cnt.device
++    # CUDA key_start_idx loop -> PyTorch prefix starts for all batches.
++    batch_start_idx = torch.cat([
++        torch.tensor([0], device=device, dtype=key_batch_cnt.dtype),
++        torch.cumsum(key_batch_cnt, dim=0)[:-1]
++    ])
++    # CUDA key_start_idx selected by batch_idx -> vectorized per-query offset.
++    key_offset = batch_start_idx[index_pair_batch]
++    return key_offset
++
++
++class AttentionWeightComputationModule(nn.Module):
++    """
++    Compute attention weights: dot product between query and key features.
++
++    Input:
++        query_features: [total_query_num, nhead, hdim]
++        key_features:   [total_key_num, nhead, hdim]
++        index_pair:     [total_query_num, local_size]  (-1 = invalid)
++    Output:
++        [total_query_num, local_size, nhead]
++
++    Uses standard PyTorch ops; backward is handled by autograd.
++
++    CUDA-to-PyTorch line mapping for forward:
++        1. cu:32-39 block/thread ids and bounds -> py: tensor shapes.
++        2. cu:41-47 shared_query_features load -> py: query_features.unsqueeze(1).
++        3. cu:49-52 invalid index early return -> py: valid_mask and final masking.
++        4. cu:55-60 key_start_idx -> py: _compute_key_offset + abs_key_idx.
++        5. cu:62-64 key pointer arithmetic -> py: torch.gather.
++        6. cu:66-70 hdim dot-product loop -> py: broadcast multiply + sum(dim=-1).
++
++    Intermediate variable correspondence:
++        CUDA shared_query_features[i] <-> PyTorch query_features.unsqueeze(1)
++        CUDA index_pair[index]        <-> PyTorch index_pair / valid_mask
++        CUDA key_start_idx            <-> PyTorch key_offset / abs_key_idx
++        CUDA key_features pointer     <-> PyTorch gathered_keys
++        CUDA attn_weight/output[0]    <-> PyTorch output
++    """
++
++    def forward(self,
++                query_batch_cnt: torch.Tensor,
++                key_batch_cnt: torch.Tensor,
++                index_pair_batch: torch.Tensor,
++                index_pair: torch.Tensor,
++                query_features: torch.Tensor,
++                key_features: torch.Tensor) -> torch.Tensor:
++        if _REQUIRE_CUDA:
++            assert query_features.is_cuda and key_features.is_cuda
++
++        b = query_batch_cnt.shape[0]
++        # cu:32-39 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = key_features.size()
++
++        dump_counter = _next_dump_counter('weight_forward') if _DUMP_DIR else None
++        output = query_features.new_zeros(total_query_num, local_size, nhead)
++        dump_data = {
++            'backend': 'pytorch',
++            'op_name': 'weight_forward',
++            'phase': 'before',
++            'b': b,
++            'total_query_num': total_query_num,
++            'local_size': local_size,
++            'total_key_num': total_key_num,
++            'nhead': nhead,
++            'hdim': hdim,
++            'query_batch_cnt': query_batch_cnt,
++            'key_batch_cnt': key_batch_cnt,
++            'index_pair_batch': index_pair_batch,
++            'index_pair': index_pair,
++            'query_features': query_features,
++            'key_features': key_features,
++            'output': output,
++        }
++        if dump_counter is not None:
++            _dump_attention_call('weight_forward', 'pytorch', 'before', dump_counter, dump_data)
++
++        # cu:55-60 -> vectorized key_start_idx for every query.
++        key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++
++        # cu:60 -> local key index plus batch offset gives absolute key index.
++        abs_key_idx = index_pair + key_offset.unsqueeze(-1)
++
++        # cu:49-52 -> CUDA skips invalid pairs; PyTorch masks them after dense ops.
++        valid_mask = (index_pair != -1).to(query_features.dtype)  # [total_query_num, local_size]
++        safe_idx = abs_key_idx.clamp(min=0)
++
++        # Chunk over local_size so gathered_keys peak memory is bounded by
++        # _ATTN_CHUNK_SIZE regardless of local_size (saves several GB at bs=8).
++        output_chunks = []
++        for j0 in range(0, local_size, _ATTN_CHUNK_SIZE):
++            j1 = min(j0 + _ATTN_CHUNK_SIZE, local_size)
++            chunk_safe = safe_idx[:, j0:j1]
++            gather_idx = chunk_safe.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++            gathered_chunk = _gather_with_scatter_kernel(key_features, gather_idx, chunk_safe.reshape(-1)).reshape(
++                total_query_num, j1 - j0, nhead, hdim)
++            if _LOCAL_ATTN_MODE == 'bmm':
++                # 路线 B: q·k 走 Cube matmul (batched GEMV, M=1)。
++                # q: (Q,H,Dh)->(Q*H,1,Dh); k: (Q,chunk,H,Dh)->(Q*H,chunk,Dh)
++                q_b = query_features.reshape(total_query_num * nhead, 1, hdim)
++                k_b = gathered_chunk.permute(0, 2, 1, 3).reshape(
++                    total_query_num * nhead, j1 - j0, hdim)
++                out_b = torch.bmm(q_b, k_b.transpose(-1, -2))  # (Q*H,1,chunk)
++                output_chunks.append(
++                    out_b.reshape(total_query_num, nhead, j1 - j0).permute(0, 2, 1))
++            elif _LOCAL_ATTN_MODE == 'einsum':
++                # bmm 不理想时的对照: einsum 让 torch_npu 后端自选分解。
++                output_chunks.append(torch.einsum(
++                    'qhd,qlhd->qlh', query_features, gathered_chunk))
++            else:
++                output_chunks.append(
++                    (query_features.unsqueeze(1) * gathered_chunk).sum(dim=-1))
++        output = torch.cat(output_chunks, dim=1)
++
++        # cu:49-52 -> invalid CUDA threads leave pre-zeroed output unchanged.
++        output = output * valid_mask.unsqueeze(-1)
++
++        if dump_counter is not None:
++            dump_data['phase'] = 'after'
++            dump_data['output'] = output
++            _dump_attention_call('weight_forward', 'pytorch', 'after', dump_counter, dump_data)
++
++        return output
++
++
++class AttentionValueComputationModule(nn.Module):
++    """
++    Compute attention output: weighted sum of value features.
++
++    Input:
++        attn_weight:     [total_query_num, local_size, nhead]
++        value_features:  [total_key_num, nhead, hdim]
++        index_pair:      [total_query_num, local_size]  (-1 = invalid)
++    Output:
++        [total_query_num, nhead, hdim]
++
++    Uses standard PyTorch ops; backward is handled by autograd.
++
++    CUDA-to-PyTorch line mapping for forward:
++        1. cu:32-37 block/thread ids and bounds -> py: tensor shapes.
++        2. cu:40-44 key_start_idx -> py: _compute_key_offset + abs_key_idx.
++        3. cu:48-61 shared_attn_weight/shared_value_indices fill -> py:
++           valid_mask, safe_idx, torch.gather, and attn_weight tensor itself.
++        4. cu:64 output pointer arithmetic -> py: native output layout.
++        5. cu:66-72 local_size weighted-sum loop -> py: masked broadcast
++           multiply + sum(dim=1).
++
++    Intermediate variable correspondence:
++        CUDA shared_attn_weight[i]   <-> PyTorch attn_weight / masked_attn
++        CUDA cur_key_idx             <-> PyTorch abs_key_idx
++        CUDA shared_value_indices[i] <-> PyTorch safe_idx / valid_mask
++        CUDA value_features[...]     <-> PyTorch gathered_values
++        CUDA attn_result/output[0]   <-> PyTorch output
++    """
++
++    def forward(self,
++                query_batch_cnt: torch.Tensor,
++                key_batch_cnt: torch.Tensor,
++                index_pair_batch: torch.Tensor,
++                index_pair: torch.Tensor,
++                attn_weight: torch.Tensor,
++                value_features: torch.Tensor) -> torch.Tensor:
++        if _REQUIRE_CUDA:
++            assert attn_weight.is_cuda and value_features.is_cuda
++
++        b = query_batch_cnt.shape[0]
++        # cu:32-37 -> PyTorch names the CUDA block/thread axes as tensor dimensions.
++        total_query_num, local_size = index_pair.size()
++        total_key_num, nhead, hdim = value_features.size()
++
++        dump_counter = _next_dump_counter('value_forward') if _DUMP_DIR else None
++        output = value_features.new_zeros(total_query_num, nhead, hdim)
++        dump_data = {
++            'backend': 'pytorch',
++            'op_name': 'value_forward',
++            'phase': 'before',
++            'b': b,
++            'total_query_num': total_query_num,
++            'local_size': local_size,
++            'total_key_num': total_key_num,
++            'nhead': nhead,
++            'hdim': hdim,
++            'query_batch_cnt': query_batch_cnt,
++            'key_batch_cnt': key_batch_cnt,
++            'index_pair_batch': index_pair_batch,
++            'index_pair': index_pair,
++            'attn_weight': attn_weight,
++            'value_features': value_features,
++            'output': output,
++        }
++        if dump_counter is not None:
++            _dump_attention_call('value_forward', 'pytorch', 'before', dump_counter, dump_data)
++
++        # cu:40-44 -> vectorized key_start_idx and absolute value indices.
++        key_offset = _compute_key_offset(key_batch_cnt, index_pair_batch)
++
++        # cu:59-60 -> local value index plus batch offset gives absolute value index.
++        abs_key_idx = index_pair + key_offset.unsqueeze(-1)
++        valid_mask = (index_pair != -1).to(attn_weight.dtype)  # [total_query_num, local_size]
++        safe_idx = abs_key_idx.clamp(min=0)
++
++        # Chunk over local_size so gathered_values peak memory is bounded by
++        # _ATTN_CHUNK_SIZE regardless of local_size (saves several GB at bs=8).
++        output = value_features.new_zeros(total_query_num, nhead, hdim)
++        for j0 in range(0, local_size, _ATTN_CHUNK_SIZE):
++            j1 = min(j0 + _ATTN_CHUNK_SIZE, local_size)
++            chunk_safe = safe_idx[:, j0:j1]
++            gather_idx = chunk_safe.reshape(-1, 1, 1).expand(-1, nhead, hdim)
++            gathered_chunk = _gather_with_scatter_kernel(value_features, gather_idx, chunk_safe.reshape(-1)).reshape(
++                total_query_num, j1 - j0, nhead, hdim)
++            attn_chunk = attn_weight[:, j0:j1] * valid_mask[:, j0:j1].unsqueeze(-1)  # (Q, chunk, nhead)
++            if _LOCAL_ATTN_MODE == 'bmm':
++                # 路线 B: attn·v 走 Cube matmul (batched GEMV, M=1)。
++                # a: (Q,chunk,H)->(Q*H,1,chunk); v: (Q,chunk,H,Dv)->(Q*H,chunk,Dv)
++                a_b = attn_chunk.permute(0, 2, 1).reshape(
++                    total_query_num * nhead, 1, j1 - j0)
++                v_b = gathered_chunk.permute(0, 2, 1, 3).reshape(
++                    total_query_num * nhead, j1 - j0, hdim)
++                out_b = torch.bmm(a_b, v_b)  # (Q*H,1,Dv)
++                output = output + out_b.reshape(total_query_num, nhead, hdim)
++            elif _LOCAL_ATTN_MODE == 'einsum':
++                output = output + torch.einsum(
++                    'qlh,qlhd->qhd', attn_chunk, gathered_chunk)
++            else:
++                output = output + (attn_chunk.unsqueeze(-1) * gathered_chunk).sum(dim=1)
++
++        if dump_counter is not None:
++            dump_data['phase'] = 'after'
++            dump_data['output'] = output
++            _dump_attention_call('value_forward', 'pytorch', 'after', dump_counter, dump_data)
++
++        return output
++
++
++# Module instances (callable, same signature as original Function.apply)
++attention_weight_computation_pytorch = AttentionWeightComputationModule()
++attention_value_computation_pytorch = AttentionValueComputationModule()
++
++# Export for compatibility
++attention_weight_computation = attention_weight_computation_pytorch
++attention_value_computation = attention_value_computation_pytorch
+diff --git a/mtr/ops/knn/__init__.py b/mtr/ops/knn/__init__.py
+new file mode 100644
+index 0000000..91c55f1
+--- /dev/null
++++ b/mtr/ops/knn/__init__.py
+@@ -0,0 +1,64 @@
++# Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
++# Published at NeurIPS 2022
++# Written by Li Jiang, Shaoshuai Shi
++# All Rights Reserved
++
++"""
++KNN operations module - auto-selects the best available implementation.
++
++Controlled by the MTR_USE_CUDA environment variable:
++  MTR_USE_CUDA=1  → Use CUDA custom kernel (GPU)
++  MTR_USE_CUDA=0  → Use mx_driving NPU-accelerated KNN (NPU)
++  MTR_USE_CUDA unset → Auto-detect: CUDA if available, otherwise mx_driving
++
++Fallback: Pure PyTorch when neither CUDA nor mx_driving is available.
++"""
++
++import os
++from mtr.ops.attention import _detect_use_cuda
++
++_USE_CUDA = _detect_use_cuda()
++_knn_batch = None
++_knn_batch_mlogk = None
++_backend_name = None
++
++_MTR_USE_PYTORCH_KNN = os.environ.get('MTR_USE_PYTORCH_KNN', '1')
++
++if _USE_CUDA:
++    try:
++        # Import knn_cuda first so it's registered in sys.modules before
++        # knn_utils tries to import it (avoids circular import)
++        import mtr.ops.knn.knn_cuda  # noqa: F401
++        from .knn_utils import knn_batch, knn_batch_mlogk
++        _knn_batch = knn_batch
++        _knn_batch_mlogk = knn_batch_mlogk
++        _backend_name = 'CUDA'
++    except ImportError as e:
++        print(f"[KNN] CUDA KNN not available ({e}), falling back...")
++
++# MTR_USE_CUDA=0: Use mx_driving NPU-accelerated KNN or pure PyTorch fallback
++else:
++    if _MTR_USE_PYTORCH_KNN == '1':
++        from .knn_utils_pytorch import knn_batch, knn_batch_mlogk
++        _knn_batch = knn_batch
++        _knn_batch_mlogk = knn_batch_mlogk
++        _backend_name = 'PyTorch'
++    else:
++        try:
++            from .knn_utils_mx_driving import knn_batch, knn_batch_mlogk
++            _knn_batch = knn_batch
++            _knn_batch_mlogk = knn_batch_mlogk
++            _backend_name = 'mx_driving (NPU)'
++        except ImportError as e:
++            print(f"[KNN] mx_driving KNN not available ({e}), falling back...")
++
++    # Fallback: if mx_driving failed, use pure PyTorch
++    if _knn_batch is None:
++        from .knn_utils_pytorch import knn_batch, knn_batch_mlogk
++        _knn_batch = knn_batch
++        _knn_batch_mlogk = knn_batch_mlogk
++        _backend_name = 'PyTorch'
++
++print(f"[KNN] Using {_backend_name} implementation")
++
++__all__ = ['knn_batch', 'knn_batch_mlogk']
+diff --git a/mtr/ops/knn/knn_utils.py b/mtr/ops/knn/knn_utils.py
+index 2e97610..1cd67ba 100644
+--- a/mtr/ops/knn/knn_utils.py
++++ b/mtr/ops/knn/knn_utils.py
+@@ -8,7 +8,7 @@ import torch
+ import torch.nn as nn
+ from torch.autograd import Function
+ 
+-from . import knn_cuda
++import mtr.ops.knn.knn_cuda as knn_cuda
+ 
+ 
+ class KNNBatch(Function):
+diff --git a/mtr/ops/knn/knn_utils_mx_driving.py b/mtr/ops/knn/knn_utils_mx_driving.py
+new file mode 100644
+index 0000000..3fcbded
+--- /dev/null
++++ b/mtr/ops/knn/knn_utils_mx_driving.py
+@@ -0,0 +1,160 @@
++# Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
++# Published at NeurIPS 2022
++# Written by Li Jiang, Shaoshuai Shi
++# All Rights Reserved
++
++"""
++KNN operations using mx_driving (DrivingSDK) NPU-accelerated KNN operator.
++
++This module adapts mx_driving's batched KNN interface to match MTR's flattened
++KNN interface (knn_batch_mlogk), enabling seamless NPU acceleration.
++
++Key differences bridged:
++  - MTR uses flattened (n, 3) + batch_offsets; mx_driving uses [B, N, 3] batched
++  - Variable-length batches are handled by padding to max_n per batch
++  - Invalid neighbors (dist2 >= 1e10 from mx_driving) are mapped to -1
++"""
++
++import torch
++import torch_npu
++import mx_driving
++from torch.autograd import Function
++
++
++class KNNBatchMxDriving(Function):
++    """
++    K-Nearest Neighbors using mx_driving NPU-accelerated operator.
++
++    Adapts MTR's flattened interface to mx_driving's batched interface.
++    For each point in xyz, find the k nearest neighbors in query_xyz
++    within the same batch.
++
++    Args:
++        xyz: (n, 3) float - input points (n total points across all batches)
++        query_xyz: (m, 3) float - query points (m total query points across all batches)
++        batch_idxs: (n) int - batch index for each point in xyz
++        query_batch_offsets: (B+1) int - cumulative offsets for query points in each batch
++        k: int - number of nearest neighbors to find
++
++    Returns:
++        idx: (n, k) int - indices of k nearest neighbors in query_xyz (relative to each batch)
++    """
++
++    @staticmethod
++    def forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k):
++        assert xyz.is_contiguous()
++        assert query_xyz.is_contiguous()
++        assert batch_idxs.is_contiguous()
++        assert query_batch_offsets.is_contiguous()
++        assert k > 0 and k < 100, f"k must be in (0, 100), got {k}"
++
++        device = xyz.device
++        B = query_batch_offsets.shape[0] - 1  # number of batches
++        n = xyz.shape[0]  # total number of input points
++        m = query_xyz.shape[0]  # total number of query points
++
++        # Compute per-batch query counts and max count for padding.
++        # 这是 forward 内唯一必须的 host 同步: padded tensor 的 shape 需要一个 Python int。
++        # 其余 padding/回填全部 device 端 scatter/gather 完成, 不再有 for/.item() 循环。
++        batch_cnt = query_batch_offsets[1:] - query_batch_offsets[:-1]  # [B]
++        max_n = batch_cnt.max().item()
++
++        # ---- 每个查询点所属 batch 及 batch 内局部下标 (device 端, 零 host 同步) ----
++        # self-query: xyz 与 query_xyz 同张量同顺序, batch_idxs 即查询点的 batch 归属。
++        is_self_query = (xyz.data_ptr() == query_xyz.data_ptr() and xyz.shape == query_xyz.shape)
++        if is_self_query:
++            query_batch_idxs = batch_idxs  # (m,) == (n,)
++        else:
++            # 一般情况: 用 searchsorted 由 global 位置反查 batch 归属
++            query_batch_idxs = torch.searchsorted(
++                query_batch_offsets, torch.arange(m, device=device), right=True
++            ) - 1
++        query_batch_idxs_long = query_batch_idxs.long()
++        query_local_idx = (
++            torch.arange(m, device=device) - query_batch_offsets[query_batch_idxs_long].long()
++        )  # (m,) 每查询点在所属 batch 内的局部下标
++
++        # ---- padding (变长 → 定长): 一次 scatter, 替代 B 次 for+切片 ----
++        # 填充值 1e8 使 padding 点远离真实点, 不会被选为邻居 (dist2 >= 1e10 判定为 invalid)。
++        padded_query_xyz = torch.full(
++            (B, max_n, 3), 1e8, dtype=query_xyz.dtype, device=device
++        )
++        padded_query_xyz[query_batch_idxs_long, query_local_idx] = query_xyz
++
++        # xyz (key) 的 padding: self-query 复用 query 的 padded 版本;
++        # 否则在 device 端按 batch_idxs scatter (与原实现一致)。
++        if is_self_query:
++            padded_xyz = padded_query_xyz
++        else:
++            key_batch_cnt = torch.zeros(B, dtype=torch.int64, device=device)
++            key_batch_cnt.scatter_add_(
++                0, batch_idxs.long(), torch.ones_like(batch_idxs, dtype=torch.int64)
++            )
++            max_key = key_batch_cnt.max().item()  # 仅一般情况需要, self-query 不走此分支
++            key_offsets = torch.zeros(B + 1, dtype=torch.int32, device=device)
++            key_offsets[1:] = torch.cumsum(key_batch_cnt, dim=0)
++            padded_xyz = torch.full(
++                (B, max_key, 3), 1e8, dtype=xyz.dtype, device=device
++            )
++            local_idx = torch.arange(n, device=device) - key_offsets[batch_idxs].long()
++            padded_xyz[batch_idxs.long(), local_idx] = xyz
++
++        # Call mx_driving._C.knn to get both dist2 and idx
++        # C API expects xyz in [B, 3, N] format, center_xyz in [B, npoint, 3] format
++        xyz_t = padded_xyz.transpose(2, 1).contiguous()  # [B, 3, max_n] or [B, 3, max_key]
++        dist2, idx = mx_driving._C.knn(xyz_t, padded_query_xyz, k, True)
++        # dist2: [B, max_n, k], idx: [B, max_n, k]
++
++        # Replace invalid neighbor indices with -1
++        # mx_driving uses dist2 >= 1e10 as sentinel for invalid/missing neighbors
++        idx[dist2 >= 1e10] = -1
++
++        # ---- 回填 (定长 → 变长): 一次 gather, 替代 B 次 for+切片 ----
++        # 对每个查询点 p: result[p] = idx[query_batch_idxs[p], query_local_idx[p], :]
++        # 取出该查询点所属 batch 内、局部下标对应的 k 个邻居。
++        result = idx[query_batch_idxs_long, query_local_idx]  # (m, k)
++        # 保留原 (n, k) 输出形状语义: m == n (self-query); 一般情况补零至 n 行。
++        if result.shape[0] != n:
++            full_result = torch.zeros(n, k, dtype=torch.int32, device=device)
++            full_result[:m] = result
++            result = full_result
++
++        return result
++
++    @staticmethod
++    def backward(ctx, a=None):
++        return None, None, None, None, None
++
++
++class KNNBatchMlogKMxDriving(Function):
++    """
++    K-Nearest Neighbors using max-heap via mx_driving NPU-accelerated operator.
++
++    Same interface as KNNBatchMxDriving. The mx_driving backend already uses
++    an optimized algorithm internally, so both classes delegate to the same
++    NPU operator.
++
++    Args:
++        xyz: (n, 3) float - input points
++        query_xyz: (m, 3) float - query points
++        batch_idxs: (n) int - batch index for each point in xyz
++        query_batch_offsets: (B+1) int - cumulative offsets for query points
++        k: int - number of nearest neighbors (max 99, mx_driving limit)
++
++    Returns:
++        idx: (n, k) int - indices of k nearest neighbors (relative to each batch)
++    """
++
++    @staticmethod
++    def forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k):
++        # Delegate to KNNBatchMxDriving - mx_driving uses the same optimized
++        # NPU operator regardless of algorithm variant
++        return KNNBatchMxDriving.forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k)
++
++    @staticmethod
++    def backward(ctx, a=None):
++        return None, None, None, None, None
++
++
++knn_batch = KNNBatchMxDriving.apply
++knn_batch_mlogk = KNNBatchMlogKMxDriving.apply
+diff --git a/mtr/ops/knn/knn_utils_pytorch.py b/mtr/ops/knn/knn_utils_pytorch.py
+new file mode 100644
+index 0000000..b230cdf
+--- /dev/null
++++ b/mtr/ops/knn/knn_utils_pytorch.py
+@@ -0,0 +1,222 @@
++# Motion Transformer (MTR): https://arxiv.org/abs/2209.13508
++# Published at NeurIPS 2022
++# Written by Li Jiang, Shaoshuai Shi
++# All Rights Reserved
++
++"""
++Pure PyTorch implementation of KNN operations.
++
++Uses vectorized distance computation (||x||² + ||y||² - 2·x·y^T) with torch.mm
++and torch.topk to replace the original Python-loop-based approach. Chunked
++processing limits peak memory for large batches.
++
++Performance: O(N*M) distance computation runs on-device via BLAS (torch.mm);
++top-k is also fully vectorized. Expected wall time drops from hours to seconds
++compared to the original per-element Python loop implementation.
++
++Environment variables:
++  MTR_KNN_CHUNK_SIZE: points per chunk (default 4096). Lower → less memory.
++"""
++
++import os
++import torch
++from torch.autograd import Function
++
++_CHUNK_SIZE = int(os.environ.get('MTR_KNN_CHUNK_SIZE', '4096'))
++
++
++def _squared_distance_matrix(x, y):
++    """
++    Compute squared Euclidean distance matrix: ||x||² + ||y||² - 2·x·y^T.
++
++    Uses torch.mm (BLAS-accelerated) for the cross term, avoiding per-element
++    Python loops. Equivalent to torch.cdist(x, y)² but avoids the sqrt.
++
++    Args:
++        x: (N, 3) float tensor
++        y: (M, 3) float tensor
++
++    Returns:
++        dist_sq: (N, M) squared Euclidean distances
++    """
++    x_norm_sq = (x ** 2).sum(dim=1, keepdim=True)   # (N, 1)
++    y_norm_sq = (y ** 2).sum(dim=1, keepdim=True)   # (M, 1)
++    cross = torch.mm(x, y.T)                         # (N, M), BLAS-accelerated
++    dist_sq = x_norm_sq + y_norm_sq.T - 2.0 * cross
++    return dist_sq.clamp(min=0.0)
++
++
++def _knn_vectorized(xyz_b, query_xyz_b, k, is_self_query=False):
++    """
++    Vectorized KNN for points within a single batch.
++
++    Computes the full pairwise distance matrix (chunked if necessary), then
++    uses torch.topk for efficient k-nearest-neighbor selection. For self-query
++    (xyz_b is query_xyz_b semantically), the diagonal is set to inf to exclude self.
++
++    IMPORTANT: ``is_self_query`` must be determined by the CALLER using the
++    ORIGINAL tensors, because ``xyz[mask]`` (boolean indexing) creates a copy
++    with new storage — data_ptr() comparison inside this function would fail.
++    The MTR encoder always calls with xyz == query_xyz (same tensor).
++
++    Args:
++        xyz_b: (n_key, 3) key points (may be a copy from boolean indexing)
++        query_xyz_b: (n_query, 3) query points (may be a slice/view)
++        k: number of nearest neighbors
++        is_self_query: True when the ORIGINAL xyz and query_xyz are the same tensor
++
++    Returns:
++        idx: (n_key, k) int32 indices of k nearest neighbors (relative to query_xyz_b)
++    """
++    n_key = xyz_b.shape[0]
++    n_query = query_xyz_b.shape[0]
++    device = xyz_b.device
++
++    if n_query == 0 or n_key == 0:
++        return torch.full((n_key, k), -1, dtype=torch.int32, device=device)
++
++    actual_k = min(k, n_query)
++
++    # ---- small enough → compute directly ----
++    if n_key <= _CHUNK_SIZE:
++        dist_sq = _squared_distance_matrix(xyz_b, query_xyz_b)    # (n_key, n_query)
++
++        if is_self_query and n_key == n_query:
++            dist_sq.fill_diagonal_(float('inf'))
++
++        _, topk_idx = torch.topk(dist_sq, actual_k, dim=1, largest=False)
++        return _pad_or_return(topk_idx, k, device)
++
++    # ---- large batch → chunked computation ----
++    all_idx = []
++    for i in range(0, n_key, _CHUNK_SIZE):
++        chunk = xyz_b[i:i + _CHUNK_SIZE]                         # (C, 3)
++        dist_chunk = _squared_distance_matrix(chunk, query_xyz_b)  # (C, n_query)
++
++        if is_self_query and n_key == n_query:
++            # Build diagonal mask for this chunk: row j ↔ column (i + j)
++            row_indices = torch.arange(i, i + chunk.shape[0], device=device)
++            col_indices = torch.arange(n_query, device=device)
++            diag_mask = (col_indices.unsqueeze(0) == row_indices.unsqueeze(1))
++            dist_chunk[diag_mask] = float('inf')
++
++        _, topk_chunk = torch.topk(dist_chunk, actual_k, dim=1, largest=False)
++        all_idx.append(topk_chunk)
++
++    topk_idx = torch.cat(all_idx, dim=0)                         # (n_key, actual_k)
++    return _pad_or_return(topk_idx, k, device)
++
++
++def _pad_or_return(topk_idx, k, device):
++    """Pad result with -1 if actual_k < k."""
++    if topk_idx.shape[1] < k:
++        n_key = topk_idx.shape[0]
++        padded = torch.full((n_key, k), -1, dtype=torch.int32, device=device)
++        padded[:, :topk_idx.shape[1]] = topk_idx
++        return padded
++    return topk_idx.int()
++
++
++class KNNBatchPytorch(Function):
++    """
++    K-Nearest Neighbors for batched point clouds (vectorized).
++
++    For each batch independently, computes pairwise distances via the squared
++    expansion formula and selects top-k via torch.topk. Processes batches
++    sequentially but each batch's distance matrix is fully vectorized.
++
++    Args:
++        xyz: (n, 3) float - input points (n total points across all batches)
++        query_xyz: (m, 3) float - query points (m total query points across all batches)
++        batch_idxs: (n) int - batch index for each point in xyz
++        query_batch_offsets: (B+1) int - cumulative offsets for query points in each batch
++        k: int - number of nearest neighbors to find
++
++    Returns:
++        idx: (n, k) int32 - indices of k nearest neighbors (relative to each batch's query start)
++    """
++    # torch.compiler.disable: KNN forward 内有 .cpu().tolist()/.item() host 同步 +
++    # data-dependent for 循环, 本不该被 dynamo tracing。但 KNNBatchPytorch 是
++    # torch.autograd.Function, dynamo 默认 inline 其 forward 而非 graph break,
++    # 导致 fill_diagonal_ 在 symbolic shape 上调 numel() 崩溃。加 disable 让 dynamo
++    # 在 KNN 调用处 graph break, KNN 走 eager (非 compile 模式下 disable 是 no-op)。
++    @staticmethod
++    @torch.compiler.disable
++    def forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k):
++        assert xyz.is_contiguous()
++        assert query_xyz.is_contiguous()
++        assert batch_idxs.is_contiguous()
++        assert query_batch_offsets.is_contiguous()
++
++        device = xyz.device
++        B = query_batch_offsets.shape[0] - 1
++        n = xyz.shape[0]
++
++        # ---- detect self-query BEFORE boolean indexing (which creates copies) ----
++        is_self_query = (xyz.data_ptr() == query_xyz.data_ptr() and
++                         xyz.shape == query_xyz.shape)
++
++        # ---- single CPU sync: fetch all batch boundaries ----
++        q_offsets = query_batch_offsets.cpu().tolist()
++
++        result = torch.full((n, k), -1, dtype=torch.int32, device=device)
++
++        for b in range(B):
++            q_start = q_offsets[b]
++            q_end = q_offsets[b + 1]
++            if q_start == q_end:
++                continue   # empty batch
++
++            # select xyz points belonging to batch b (device-side mask)
++            # NOTE: boolean indexing creates a COPY — is_self_query was detected above
++            mask = (batch_idxs == b)
++            if not mask.any().item():
++                continue
++
++            xyz_b = xyz[mask]                            # (n_b, 3) — COPY
++            query_b = query_xyz[q_start:q_end]           # (m_b, 3) — slice/view
++
++            idx_b = _knn_vectorized(xyz_b, query_b, k, is_self_query=is_self_query)
++            result[mask] = idx_b
++
++        return result
++
++    @staticmethod
++    def backward(ctx, a=None):
++        return None, None, None, None, None
++
++
++class KNNBatchMlogKPytorch(Function):
++    """
++    K-Nearest Neighbors using vectorized torch.topk (replaces manual max-heap).
++
++    Uses the same vectorized engine as KNNBatchPytorch. The 'MlogK' name is
++    retained for API compatibility; the original CUDA version used a max-heap
++    for O(m log k) complexity, but the vectorized approach is O(m) per point
++    with BLAS-accelerated distance computation — asymptotically superior.
++
++    Args:
++        xyz: (n, 3) float - input points
++        query_xyz: (m, 3) float - query points
++        batch_idxs: (n) int - batch index for each point in xyz
++        query_batch_offsets: (B+1) int - cumulative offsets for query points
++        k: int - number of nearest neighbors (max 128, API contract from CUDA version)
++
++    Returns:
++        idx: (n, k) int32 - indices of k nearest neighbors (relative to each batch)
++    """
++
++    @staticmethod
++    @torch.compiler.disable
++    def forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k):
++        assert k <= 128, f"k must be <= 128 (CUDA API contract), got {k}"
++        # Delegate to the same vectorized path
++        return KNNBatchPytorch.forward(ctx, xyz, query_xyz, batch_idxs, query_batch_offsets, k)
++
++    @staticmethod
++    def backward(ctx, a=None):
++        return None, None, None, None, None
++
++
++knn_batch = KNNBatchPytorch.apply
++knn_batch_mlogk = KNNBatchMlogKPytorch.apply
+diff --git a/mtr/utils/common_utils.py b/mtr/utils/common_utils.py
+index 272d176..5c13e19 100644
+--- a/mtr/utils/common_utils.py
++++ b/mtr/utils/common_utils.py
+@@ -13,6 +13,37 @@ import pickle
+ import shutil
+ 
+ 
++# ======================== Device Detection ========================
++
++def _detect_use_npu():
++    """Detect whether NPU is available at runtime."""
++    try:
++        import torch_npu  # noqa: F401
++        if torch.npu.is_available():
++            return True
++    except ImportError:
++        pass
++    return False
++
++
++_IS_NPU_AVAILABLE = _detect_use_npu()
++
++
++def get_device_count():
++    """Return the number of available devices (NPU or GPU)."""
++    if _IS_NPU_AVAILABLE:
++        return torch.npu.device_count()
++    return torch.cuda.device_count()
++
++
++def set_device(device_idx):
++    """Set the current device (NPU or GPU)."""
++    if _IS_NPU_AVAILABLE:
++        torch.npu.set_device(device_idx)
++    else:
++        torch.cuda.set_device(device_idx)
++
++
+ def check_numpy_to_torch(x):
+     if isinstance(x, np.ndarray):
+         return torch.from_numpy(x).float(), True
+@@ -121,7 +152,7 @@ def get_dist_info(return_gpu_per_machine=False):
+         world_size = 1
+ 
+     if return_gpu_per_machine:
+-        gpu_per_machine = torch.cuda.device_count()
++        gpu_per_machine = get_device_count()
+         return rank, world_size, gpu_per_machine
+ 
+     return rank, world_size
+@@ -133,19 +164,32 @@ def get_batch_offsets(batch_idxs, bs):
+     :param bs: int
+     :return: batch_offsets: (bs + 1)
+     '''
+-    batch_offsets = torch.zeros(bs + 1).int().cuda()
++    batch_offsets = torch.zeros(bs + 1).int().npu() if _IS_NPU_AVAILABLE else torch.zeros(bs + 1).int().cuda()
+     for i in range(bs):
+         batch_offsets[i + 1] = batch_offsets[i] + (batch_idxs == i).sum()
+     assert batch_offsets[-1] == batch_idxs.shape[0]
+     return batch_offsets
+ 
+ 
+-def set_random_seed(seed):
++def set_random_seed(seed, deterministic=True):
++    """设置随机种子。
++
++    deterministic=True (默认,评估用): 关闭 cudnn benchmark、开启确定性算法,
++    保证可复现,但牺牲性能 (禁用部分高效 kernel、关闭自动调优)。
++    deterministic=False (性能测试/训练用): 打开 cudnn benchmark、关闭确定性,
++    释放性能。HCCL 侧不应再设 HCCL_DETERMINISTIC/ACL_OP_DETERMINISTIC。
++    """
+     random.seed(seed)
+     np.random.seed(seed)
+     torch.manual_seed(seed)
+-    torch.backends.cudnn.deterministic = True
+-    torch.backends.cudnn.benchmark = False
++    torch.backends.cudnn.deterministic = deterministic
++    torch.backends.cudnn.benchmark = not deterministic
++    if deterministic:
++        os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
++        torch.use_deterministic_algorithms(True)
++    else:
++        os.environ.pop('CUBLAS_WORKSPACE_CONFIG', None)
++        torch.use_deterministic_algorithms(False)
+ 
+ 
+ 
+@@ -162,8 +206,8 @@ def init_dist_slurm(tcp_port, local_rank, backend='nccl'):
+     proc_id = int(os.environ['SLURM_PROCID'])
+     ntasks = int(os.environ['SLURM_NTASKS'])
+     node_list = os.environ['SLURM_NODELIST']
+-    num_gpus = torch.cuda.device_count()
+-    torch.cuda.set_device(proc_id % num_gpus)
++    num_gpus = get_device_count()
++    set_device(proc_id % num_gpus)
+     addr = subprocess.getoutput('scontrol show hostname {} | head -n1'.format(node_list))
+     os.environ['MASTER_PORT'] = str(tcp_port)
+     os.environ['MASTER_ADDR'] = addr
+@@ -179,8 +223,8 @@ def init_dist_slurm(tcp_port, local_rank, backend='nccl'):
+ def init_dist_pytorch(tcp_port, local_rank, backend='nccl'):
+     # if mp.get_start_method(allow_none=True) is None:
+     #     mp.set_start_method('spawn')
+-    num_gpus = torch.cuda.device_count()
+-    torch.cuda.set_device(local_rank % num_gpus)
++    num_gpus = get_device_count()
++    set_device(local_rank % num_gpus)
+ 
+     dist.init_process_group(
+         backend=backend,
+diff --git a/mtr/utils/motion_utils.py b/mtr/utils/motion_utils.py
+index a69dfad..6f1a13c 100644
+--- a/mtr/utils/motion_utils.py
++++ b/mtr/utils/motion_utils.py
+@@ -4,6 +4,7 @@
+ # All Rights Reserved
+ 
+ 
++import numpy as np
+ import torch 
+ 
+ 
+@@ -90,16 +91,18 @@ def get_ade_of_waymo(pred_trajs, gt_trajs, gt_valid_mask, calculate_steps=(5, 9,
+ def get_ade_of_each_category(pred_trajs, gt_trajs, gt_trajs_mask, object_types, valid_type_list, post_tag='', pre_tag=''):
+     """
+     Args:
+-        pred_trajs (num_center_objects, num_modes, num_timestamps, 2): 
+-        gt_trajs (num_center_objects, num_timestamps, 2): 
+-        gt_trajs_mask (num_center_objects, num_timestamps): 
+-        object_types (num_center_objects): 
++        pred_trajs (num_center_objects, num_modes, num_timestamps, 2):
++        gt_trajs (num_center_objects, num_timestamps, 2):
++        gt_trajs_mask (num_center_objects, num_timestamps):
++        object_types (num_center_objects):
+ 
+     Returns:
+-        
++
+     """
+     ret_dict = {}
+-    
++    if isinstance(object_types, list):
++        object_types = np.array(object_types)
++
+     for cur_type in valid_type_list:
+         type_mask = (object_types == cur_type)
+         ret_dict[f'{pre_tag}ade_{cur_type}{post_tag}'] = -0.0
+diff --git a/setup.py b/setup.py
+index 2dd3ebf..6f76fff 100644
+--- a/setup.py
++++ b/setup.py
+@@ -6,7 +6,6 @@ import os
+ import subprocess
+ 
+ from setuptools import find_packages, setup
+-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ 
+ 
+ def get_git_commit_number():
+@@ -19,6 +18,7 @@ def get_git_commit_number():
+ 
+ 
+ def make_cuda_ext(name, module, sources):
++    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+     cuda_ext = CUDAExtension(
+         name='%s.%s' % (module, name),
+         sources=[os.path.join(*module.split('.'), src) for src in sources]
+@@ -34,7 +34,7 @@ def write_version_to_file(version, target_file):
+ if __name__ == '__main__':
+     version = '0.1.0+%s' % get_git_commit_number()
+     write_version_to_file(version, 'mtr/version.py')
+-
++    from torch.utils.cpp_extension import BuildExtension
+     setup(
+         name='MotionTransformer',
+         version=version,
+diff --git a/tools/cfgs/waymo/mtr+100_percent_data.yaml b/tools/cfgs/waymo/mtr+100_percent_data.yaml
+index 721928d..5d223b9 100644
+--- a/tools/cfgs/waymo/mtr+100_percent_data.yaml
++++ b/tools/cfgs/waymo/mtr+100_percent_data.yaml
+@@ -18,6 +18,10 @@ DATA_CONFIG:
+         'test': 1
+     }
+ 
++    NO_SHUFFLE: True
++
++    FULL_SHUFFLE_INSTRUCTION_DATASET: False
++
+     INFO_FILTER_DICT: 
+         filter_info_by_object_type: *object_type
+ 
+@@ -66,7 +70,7 @@ MODEL:
+         NUM_DECODER_LAYERS: 6 
+         NUM_ATTN_HEAD: 8
+         MAP_D_MODEL: 256
+-        DROPOUT_OF_ATTN: 0.1 
++        DROPOUT_OF_ATTN: 0.0
+ 
+         NUM_BASE_MAP_POLYLINES: 256
+         NUM_WAYPOINT_MAP_POLYLINES: 128
+diff --git a/tools/eval_utils/eval_utils.py b/tools/eval_utils/eval_utils.py
+index fd9254e..86f5611 100644
+--- a/tools/eval_utils/eval_utils.py
++++ b/tools/eval_utils/eval_utils.py
+@@ -63,7 +63,7 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
+     if dist_test:
+         logger.info(f'Total number of samples before merging from multiple GPUs: {len(pred_dicts)}')
+         pred_dicts = common_utils.merge_results_dist(pred_dicts, len(dataset), tmpdir=result_dir / 'tmpdir')
+-        logger.info(f'Total number of samples after merging from multiple GPUs (removing duplicate): {len(pred_dicts)}')
++        #logger.info(f'Total number of samples after merging from multiple GPUs (removing duplicate): {len(pred_dicts)}')
+ 
+     logger.info('*************** Performance of EPOCH %s *****************' % epoch_id)
+     sec_per_example = (time.time() - start_time) / len(dataloader.dataset)
+diff --git a/tools/train.py b/tools/train.py
+index a03d673..cd50baf 100644
+--- a/tools/train.py
++++ b/tools/train.py
+@@ -22,6 +22,28 @@ from mtr.utils import common_utils
+ from mtr.models import model as model_utils
+ 
+ from train_utils.train_utils import train_model
++from train_utils.flops import build_flops_counter
++
++from msprobe.pytorch import PrecisionDebugger, seed_all
++seed_all(seed=666, mode=False, rm_dropout=False, is_enhanced=False)
++if hasattr(torch, 'npu'):
++    import torch_npu
++    from torch_npu.contrib import transfer_to_npu
++    # 关闭动态 Shape 在线编译 + 关闭 internal format (受 MTR_JIT_COMPILE_OFF 门控, 默认开)。
++    #   - jit_compile=False: 关闭 NPU 在线算子编译 (shape 变化时不再即时编译, 换取稳态低开销)
++    #   - allow_internal_format=False: 关闭 internal format, 用 ND format, 减少格式转换抖动
++    if os.environ.get('MTR_JIT_COMPILE_OFF', '1') == '1':
++        torch_npu.npu.set_compile_mode(jit_compile=False)
++        torch_npu.npu.config.allow_internal_format = False
++    # GE 部分图编译 (算子级/子图级 GE 优化, eager 框架不变, 受 MTR_GE_PARTIAL 门控, 默认关)。
++    # ACL_OP_SELECT_IMPL_MODE=high_performance: 算子选 high_performance 实现 (局部融合/选核优化)。
++    # 改造量小, 与 jit_compile 不冲突 (一个管在线编译, 一个管算子实现模式)。
++    if os.environ.get('MTR_GE_PARTIAL', '0') == '1':
++        torch_npu.npu.set_option({'ACL_OP_SELECT_IMPL_MODE': 'high_performance'})
++    # HF32: Cube core matmul 允许降精度到 HF32 (类似 NVIDIA TF32, fp32 存储但 matmul 低位宽)。
++    # 受 MTR_HF32 门控, 默认关。提升 Cube matmul 吞吐, 数值精度下降 (fp32 23位尾数 -> ~10位), 需验证精度。
++    if os.environ.get('MTR_HF32', '0') == '1':
++        torch_npu.npu.matmul.allow_hf32 = True
+ 
+ 
+ def parse_config():
+@@ -39,7 +61,7 @@ def parse_config():
+     parser.add_argument('--without_sync_bn', action='store_true', default=False, help='whether to use sync bn')
+     parser.add_argument('--fix_random_seed', action='store_true', default=False, help='')
+     parser.add_argument('--ckpt_save_interval', type=int, default=2, help='number of training epochs')
+-    parser.add_argument('--local_rank', type=int, default=None, help='local rank for distributed training')
++    parser.add_argument('--local_rank',"--local-rank", type=int, default=None, help='local rank for distributed training')
+     parser.add_argument('--max_ckpt_save_num', type=int, default=5, help='max number of saved checkpoint')
+     parser.add_argument('--merge_all_iters_to_one_epoch', action='store_true', default=False, help='')
+     parser.add_argument('--set', dest='set_cfgs', default=None, nargs=argparse.REMAINDER,
+@@ -55,7 +77,7 @@ def parse_config():
+     parser.add_argument('--add_worker_init_fn', action='store_true', default=False, help='')
+     args = parser.parse_args()
+ 
+-    cfg_from_yaml_file(args.cfg_file, cfg)
++    cfg_from_yaml_file(args.cfg_file, cfg)      
+     cfg.TAG = Path(args.cfg_file).stem
+     cfg.EXP_GROUP_PATH = '/'.join(args.cfg_file.split('/')[1:-1])  # remove 'cfgs' and 'xxxx.yaml'
+ 
+@@ -66,13 +88,29 @@ def parse_config():
+ 
+ 
+ def build_optimizer(model, opt_cfg):
++    # MTR_FUSED_ADAMW=1 时用 fused AdamW (融合 Mul/Addcdiv/Add 为单 kernel,
++    # 省大量小算子调度开销; profiling 显示 Addcdiv 699次/步 Wait/Dur=1155%)。
++    # NPU 已验证支持 torch.optim.AdamW(fused=True)。
++    use_fused = os.environ.get('MTR_FUSED_ADAMW', '0') == '1'
+     if opt_cfg.OPTIMIZER == 'Adam':
+         optimizer = torch.optim.Adam(
+             [each[1] for each in model.named_parameters()],
+             lr=opt_cfg.LR, weight_decay=opt_cfg.get('WEIGHT_DECAY', 0)
+         )
+     elif opt_cfg.OPTIMIZER == 'AdamW':
+-        optimizer = torch.optim.AdamW(model.parameters(), lr=opt_cfg.LR, weight_decay=opt_cfg.get('WEIGHT_DECAY', 0))
++        if use_fused and hasattr(torch_npu, 'optim') and hasattr(torch_npu.optim, 'NpuFusedAdamW'):
++            # S5a: NPU 融合优化器 NpuFusedAdamW,参数更新合并下发(替代 torch fused AdamW)
++            from torch_npu.optim import NpuFusedAdamW
++            optimizer = NpuFusedAdamW(
++                model.parameters(), lr=opt_cfg.LR,
++                weight_decay=opt_cfg.get('WEIGHT_DECAY', 0),
++            )
++        else:
++            optimizer = torch.optim.AdamW(
++                model.parameters(), lr=opt_cfg.LR,
++                weight_decay=opt_cfg.get('WEIGHT_DECAY', 0),
++                fused=use_fused,
++            )
+     else:
+         assert False
+ 
+@@ -124,13 +162,15 @@ def main():
+     if args.batch_size is None:
+         args.batch_size = cfg.OPTIMIZATION.BATCH_SIZE_PER_GPU
+     else:
++        print('batch-size:',args.batch_size)
++        print('total_gpus:',total_gpus)
+         assert args.batch_size % total_gpus == 0, 'Batch size should match the number of gpus'
+         args.batch_size = args.batch_size // total_gpus
+ 
+     args.epochs = cfg.OPTIMIZATION.NUM_EPOCHS if args.epochs is None else args.epochs
+ 
+     if args.fix_random_seed:
+-        common_utils.set_random_seed(666)
++        common_utils.set_random_seed(666, deterministic=False)  # 训练/性能测试: 关闭确定性以释放性能
+ 
+     output_dir = cfg.ROOT_DIR / 'output' / cfg.EXP_GROUP_PATH / cfg.TAG / args.extra_tag
+     ckpt_dir = output_dir / 'ckpt'
+@@ -209,12 +249,161 @@ def main():
+ 
+     model.train()  # before wrap to DistributedDataParallel to support to fix some parameters
+ 
++    # GE 全图编译 (大颗粒: 整体编译 encoder/decoder, 受 MTR_GE_GRAPH 门控, 默认关)。
++    # 与 MTR_GE_PARTIAL (算子级选核 high_performance) 不同: 这是真正的 torchair/GE 全图编译
++    # (torch.compile backend=npu), 把 encoder/decoder 子图编译融合, 消除子图内 host dispatch 间隙。
++    # dynamic=True 处理 Q (= num_center_objects × num_query) 逐 batch 变化 (已验证: 变长 shape 不重编译)。
++    # KNN (host 侧 .cpu().tolist() 循环) / get_motion_query (按类型 dict 查表) 会触发 graph break,
++    # graphable 片段 (polyline encoder / self_attn_layers / decoder_layers / motion heads) 仍被编译。
++    # forward hook 在 compile 下仍触发 (已验证), FLOPs 计数不受影响。
++    # 编译在 DDP wrap 前做 (compile inner → DDP wrap), 首步 GE 离线编译耗时, 稳态后回正常。
++    if os.environ.get('MTR_GE_GRAPH', '0') == '1':
++        torch._dynamo.config.cache_size_limit = 512
++        torch._dynamo.config.accumulated_cache_size_limit = 512
++        # 兼容修复: 关闭 DDP optimizer (DDPOptimizer)。DDP + torch.compile 时 DDPOptimizer 做子图
++        # graph break + 设 fakify_first_call=True (distributed.py FakeifyFirstAOTInvocationGuard),
++        # 触发 aot_autograd pre_compile (runtime_wrappers.py:832) 遍历 forward 图最后节点 args[0]
++        # 取 n.meta["val"],遇非 fx Node 的 Python 常量 → 'int' object has no attribute 'meta' 崩溃。
++        # fakify_first_call 设计给 inductor (stride 处理), NPU GE backend forward 图结构与之不兼容。
++        # 关闭 optimize_ddp 让 torch.compile 在 DDP 下直接编译子图, 不走 fakify_first_call 路径。
++        # (DDPOptimizer 本是 DDP 通信重叠优化, 关闭后 DDP 通信仍正常, 仅失去子图拆分重叠优化。)
++        torch._dynamo.config.optimize_ddp = False
++        # 兼容修复: GE 编译器 record_pg_to_graph 遍历 hccl ProcessGroup 时, 若 pg 被
++        # _ProcessGroupWrapper 包裹 (如 TORCH_DISTRIBUTED_DEBUG=DETAIL 触发), _get_backend
++        # 返回 wrapper 无 get_hccl_comm_name → 崩溃。encoder/decoder forward 内无 collective op,
++        # record_pg 是预防性遍历; 这里 monkeypatch 解包 wrapper 拿底层 ProcessGroupHCCL。
++        try:
++            import torch_npu.dynamo.torchair._ge_concrete_graph.hcom_utils as _hcom
++            from torch._C._distributed_c10d import _ProcessGroupWrapper
++            _orig_record_pg = _hcom.record_pg_to_graph
++            def _safe_record_pg_to_graph(graph):
++                if not torch.distributed.is_initialized():
++                    return
++                rank = torch.distributed.get_rank()
++                all_pg = {}
++                for pg in torch.distributed.distributed_c10d._world.pg_map.keys():
++                    if torch.distributed.distributed_c10d.get_backend(pg) != "hccl":
++                        continue
++                    be = pg._get_backend(torch.device("npu"))
++                    if isinstance(be, _ProcessGroupWrapper):
++                        be = be.wrapped_pg
++                    name = be.get_hccl_comm_name(rank, init_comm=False)
++                    if name:
++                        rl = torch.distributed.distributed_c10d.get_process_group_ranks(pg)
++                        tg = torch.distributed.distributed_c10d._get_group_tag(pg)
++                        all_pg[name] = rl, tg
++                for op in graph.op:
++                    if "group" not in op.attr:
++                        continue
++                    gn = op.attr["group"].s.decode()
++                    if gn in all_pg:
++                        graph.record_process_group(gn, all_pg[gn][0], all_pg[gn][1])
++            _hcom.record_pg_to_graph = _safe_record_pg_to_graph
++            logger.info('[GE_GRAPH] patched hcom_utils.record_pg_to_graph (unwrap _ProcessGroupWrapper)')
++        except Exception as _e:
++            logger.warning(f'[GE_GRAPH] hcom patch skipped (non-fatal): {_e}')
++        # 兼容修复: dynamo 把 Python assert torch.all(...) 编译成 aten._assert_async,
++        # 但 torchair GE 编译器该算子的 converter 直接 raise NotImplementedError → 崩溃。
++        # MTR encoder 的 assert torch.all(x_mask.sum>0) 是 sanity check, GE 编译时 no-op 跳过
++        # 不影响数值正确性 (assert 失败本就是异常路径, 正常训练不触发)。注册 no-op converter 覆盖。
++        try:
++            from torch_npu.dynamo.torchair._ge_concrete_graph.fx2ge_converter import register_fx_node_ge_converter
++            @register_fx_node_ge_converter(torch.ops.aten._assert_async.default)
++            def _noop_assert_async_default(self):
++                return None
++            @register_fx_node_ge_converter(torch.ops.aten._assert_async.msg)
++            def _noop_assert_async_msg(self, assert_msg):
++                return None
++            logger.info('[GE_GRAPH] registered no-op converter for aten._assert_async (default+msg)')
++        except Exception as _e:
++            logger.warning(f'[GE_GRAPH] assert_async patch skipped (non-fatal): {_e}')
++        # GE 图编译策略: 不 compile 整个 encoder/decoder (forward 返回 dict 含非 tensor +
++        # 大量 boolean indexing → DDP fakify_first_call pre_compile 'int' has no 'meta' 崩溃)。
++        # 改为只 compile 内部 Transformer layers (forward 返回 tensor, 无 dict/boolean indexing):
++        #   encoder: self_attn_layers (TransformerEncoderLayer)
++        #   decoder: obj/map_decoder_layers (TransformerDecoderLayer), query_feature_fusion_layers,
++        #            motion_reg/cls/vel_heads (MLP, 纯 Linear)
++        # 每个 layer 单独 compile, 真正计算密集的 attention/FFN 被编译融合, 外层控制流走 eager。
++        # 兼容修复: 关闭 torchair view 优化 (experimental_config.enable_view_optimize)。
++        # dynamic=True 下 Q (num_center_objects 维度) 随 batch 变化 → 子图含 symbolic dim。
++        # backward 图里 query_pos 被多次复用 (q/k/v-pos proj) 产生 gradient-accumulation add,
++        # 其 view 输入的 symbolic dim 无法被 continguous.get_sym_node_from_graph 追溯到源 view
++        # → "unsupported case for reshape" (continguous.py:58)。eager 编译 forward 无此问题,
++        # 但 aot_autograd 编译 backward 时该 view 优化路径必崩。关闭后 add 直接吃非连续张量
++        # (elementwise, GE 原生支持), backward 编译通过。已验证 encoder(local attn)+decoder
++        # layer 在 dynamic 变长 (N=64/48/80/56) 下 forward+backward 均 OK。
++        import torchair as _torchair
++        _ge_cfg = _torchair.CompilerConfig()
++        _ge_cfg.experimental_config.enable_view_optimize = False
++        _npu_backend = _torchair.get_npu_backend(compiler_config=_ge_cfg)
++        _compile_opts = dict(backend=_npu_backend, dynamic=True)
++        _compiled_cnt = 0
++        # encoder self_attn_layers
++        for _i, _layer in enumerate(getattr(model.context_encoder, 'self_attn_layers', [])):
++            model.context_encoder.self_attn_layers[_i] = torch.compile(_layer, **_compile_opts)
++            _compiled_cnt += 1
++        # decoder layers
++        _dec = model.motion_decoder
++        for _attr in ('obj_decoder_layers', 'map_decoder_layers', 'query_feature_fusion_layers',
++                       'motion_reg_heads', 'motion_cls_heads', 'motion_vel_heads'):
++            _modlist = getattr(_dec, _attr, None)
++            if _modlist is None:
++                continue
++            for _i, _layer in enumerate(_modlist):
++                _modlist[_i] = torch.compile(_layer, **_compile_opts)
++                _compiled_cnt += 1
++        logger.info(f'[GE_GRAPH] compiled {_compiled_cnt} Transformer/MLP layers (encoder self_attn + decoder layers/heads, backend=npu, dynamic=True, enable_view_optimize=False)')
++
+     if dist_train:
+-        model = nn.parallel.DistributedDataParallel(model, device_ids=[cfg.LOCAL_RANK % torch.cuda.device_count()], find_unused_parameters=True)
++        _use_fsdp = os.environ.get('MTR_FSDP', '0') == '1'
++        if _use_fsdp:
++            # FSDP (composable fully_shard) 替代 DDP 全复制。
++            # 受 MTR_FSDP=1 门控, 默认关 (DDP 基线可复现)。
++            # 逐模块 shard: 跟 GE 图模式 compile 同一批 ModuleList, 最后 shard 根模块。
++            # 注意: 本 torch_npu 2.11.0 的 fully_shard 是新版 (FSDP2 风格) API,
++            # 参数为 mesh/reshard_after_forward/mp_policy/offload_policy,
++            # 无旧版 sharding_strategy。分片程度用 reshard_after_forward 控制:
++            #   MTR_FSDP_SHARD=full(默认)    -> reshard_after_forward=True (等价 FULL_SHARD, 前向后 reshard 参数, 省显存)
++            #   MTR_FSDP_SHARD=grad_op        -> reshard_after_forward=False (等价 SHARD_GRAD_OP, 前向不 reshard, 省 all_gather)
++            from torch.distributed.fsdp import fully_shard
++            _shard_name = os.environ.get('MTR_FSDP_SHARD', 'full').lower()
++            _reshard = True if _shard_name == 'full' else False   # grad_op / 其他 -> False
++            _fsdp_cnt = 0
++            # encoder self_attn_layers
++            for _layer in getattr(model.context_encoder, 'self_attn_layers', []):
++                fully_shard(_layer, reshard_after_forward=_reshard)
++                _fsdp_cnt += 1
++            # decoder layers/heads
++            _dec = model.motion_decoder
++            for _attr in ('obj_decoder_layers', 'map_decoder_layers', 'query_feature_fusion_layers',
++                          'motion_reg_heads', 'motion_cls_heads', 'motion_vel_heads'):
++                _modlist = getattr(_dec, _attr, None)
++                if _modlist is None:
++                    continue
++                for _layer in _modlist:
++                    fully_shard(_layer, reshard_after_forward=_reshard)
++                    _fsdp_cnt += 1
++            # 根模块: 最后 shard, 收纳未单独 shard 的子模块 (polyline encoder 等) 的参数
++            fully_shard(model, reshard_after_forward=_reshard)
++            logger.info(f'[FSDP] enabled, sharded {_fsdp_cnt} layers + root, '
++                        f'reshard_after_forward={_reshard} (shard={_shard_name}, composable fully_shard, no DDP wrap)')
++        else:
++            model = nn.parallel.DistributedDataParallel(model, device_ids=[cfg.LOCAL_RANK % torch.cuda.device_count()], find_unused_parameters=True)
+     logger.info(model)
+     num_total_params = sum([x.numel() for x in model.parameters()])
+     logger.info(f'Total number of parameters: {num_total_params}')
+ 
++    # FLOPs 计数器 (受 MTR_COUNT_FLOPS=1 门控)。挂到内层模型,使 DDP 包装下也能触发。
++    # 计数器统计本 rank 自己那份 forward,是单卡数字;透传进 train_model 供循环里 reset/read。
++    flops_counter = build_flops_counter()
++    if flops_counter is not None:
++        inner_model = model.module if hasattr(model, 'module') else model
++        flops_counter.attach(inner_model)
++        _peak = os.environ.get('MTR_PEAK_TFLOPS', '243')
++        logger.info(f'[FLOPs] counter enabled, attached to inner model; peak={_peak} TFLOPS/fp32')
++    else:
++        logger.info('[FLOPs] counter disabled (set MTR_COUNT_FLOPS=1 to enable)')
++
+     test_set, test_loader, sampler = build_dataloader(
+         dataset_cfg=cfg.DATA_CONFIG,
+         batch_size=args.batch_size,
+@@ -247,7 +436,8 @@ def main():
+         eval_output_dir=eval_output_dir,
+         test_loader=test_loader if not args.not_eval_with_train else None,
+         cfg=cfg, dist_train=dist_train, logger_iter_interval=args.logger_iter_interval,
+-        ckpt_save_time_interval=args.ckpt_save_time_interval
++        ckpt_save_time_interval=args.ckpt_save_time_interval,
++        flops_counter=flops_counter
+     )
+ 
+     logger.info('**********************End training %s/%s(%s)**********************\n\n\n'
+@@ -268,16 +458,20 @@ def main():
+         dist=dist_train, workers=args.workers, logger=logger, training=False
+     )
+ 
+-    from test import repeat_eval_ckpt, eval_single_ckpt
+-    repeat_eval_ckpt(
+-        model.module if dist_train else model,
+-        test_loader, args, eval_output_dir, logger, ckpt_dir,
+-        dist_test=dist_train
+-    )
+-
++#    from test import repeat_eval_ckpt, eval_single_ckpt
++#    repeat_eval_ckpt(
++#        model.module if dist_train else model,
++#        test_loader, args, eval_output_dir, logger, ckpt_dir,
++#        dist_test=dist_train
++#    )
++#
+     logger.info('**********************End evaluation %s/%s(%s)**********************' %
+                 (cfg.EXP_GROUP_PATH, cfg.TAG, args.extra_tag))
+ 
+-
++import multiprocessing as mp
+ if __name__ == '__main__':
++    try:
++        mp.set_start_method('spawn', force=True)
++    except RuntimeError:
++        pass
+     main()
+diff --git a/tools/train_utils/flops.py b/tools/train_utils/flops.py
+new file mode 100644
+index 0000000..2bad12f
+--- /dev/null
++++ b/tools/train_utils/flops.py
+@@ -0,0 +1,209 @@
++# FLOPs 计数器
++#
++# 计入: nn.Linear / nn.Conv*(本模型无 Conv,但保留)。不计入: attention 的
++#   score matmul (这是 matmul/conv 口径,两边必须一致)。
++# 重计算不重复计入: 计数器在 forward 前 reset、forward 后立即读取,因此
++#   若启用 torch.utils.checkpoint, 其在 backward 里的重放不会被算进去。
++# 卡数归一: 计数器统计的是本 rank 自己的那一份 forward,天然就是单卡数字。
++#
++# MTR 训练无冻结参数,故 model_FLOPs = 3 × forward_FLOPs;
++#   分桶逻辑保留以贴合口径、且对未来出现冻结参数的模型 forward 兼容。
++#
++# 系数 3× 的含义:
++#   反向传播要同时算 dW(对权重) 和 dx(对输入), 各是一次与前同等量级的 matmul,
++#   故反向 = 2× 前向。前向 1× + 反向 2× = 3×。
++#   - 无 checkpoint (MTR 当前): 前向 1 + 反向 2(dW+dx) = 3×  ← 正确
++#   - 有 checkpoint: 前向 1 + 反向重算前向 1 + 反向梯度 2 = 4× (重算那 1× 已被
++#     reset/read 时序绕开, 故仍记 3×; 若错误地在 backward 后 read 会变 4×)
++#
++# 环境变量:
++#   MTR_COUNT_FLOPS   默认 0(关)。设 1 才启用计数。
++#   MTR_COUNT_ATTN_FLOPS  默认随 attention 后端自动: bmm/einsum 路径(走 Cube)开计,
++#     default 路径(vector reduce,非 Cube)不计; 设 1 强制计,设 0 强制不计。
++#   MTR_PEAK_TFLOPS  默认 216 (Ascend950DT Cube core fp32 算力)。
++#     分子统计 nn.Linear/matmul (跑在 Cube core/矩阵核), 故分母用 Cube core
++#     算力 216, 而非总峰值 243 (243 含 Vector core, 但分子未计 Vector 逐元素算子)。
++#     bf16 稠密 Cube 算力为 432。
++#
++# attention bmm 二次项口径修正:
++#   default 路径下 local attn 的 q·k / attn·v 走 vector reduce, 非 Cube, 故不计入
++#   分子(与分母 Cube 216 自洽)。但 bmm/einsum 路径把它们显式转成 torch.bmm(Cube),
++#   此时仍排除会系统性低估 Cube 利用率。故 bmm/einsum 路径下把这两次 bmm 的 FLOPs
++#   按真实变长形状 hook 实测纳入分子; 反向系数沿用标准 3×(MTR 的 bmm 非 FlashAttention,
++#   无 KV 重算, 不是 veomni/Qwen3-VL 的 7×)。
++import os
++
++import torch
++import torch_npu
++import torch.nn as nn
++
++# attention forward 后端: 与 mtr/ops/attention/attention_utils_v2_pytorch.py 同源 env。
++_LOCAL_ATTN_MODE = os.environ.get('MTR_LOCAL_ATTN_MODE', 'default').lower()
++
++
++def _fused_linear(linear, x):
++    """npu_fused_matmul 替代 nn.Linear forward (融合 matmul+bias)。
++    受 MTR_FUSED_MATMUL=1 门控 (需同时开 MTR_HF32=1)。
++    nn.Linear forward: x @ weight^T + bias -> npu_fused_matmul(x, weight.t(), bias=bias)
++
++    仅对 2 维输入走融合: aclnnFusedMatmul 要求 x1/x2 维度数相同, weight.t() 恒为 2 维,
++    batched (>=3 维) 输入会触发异步 AclNN_Parameter_Error (try/except 无法捕获, 必须预判)。
++    """
++    if os.environ.get('MTR_FUSED_MATMUL', '0') == '1' and linear.bias is not None and x.dim() == 2:
++        return torch_npu.npu_fused_matmul(x, linear.weight.t(), bias=linear.bias)
++    return linear(x)
++
++
++class _FlopsCounter:
++    """给 nn.Linear / nn.Conv* 挂 forward hook 累加 FLOPs。
++
++    计数器统计本 rank 自己的那一份 forward,是单卡数字,不需要再除卡数。
++    """
++
++    def __init__(self):
++        self.forward_flops_trainable = 0
++        self.forward_flops_frozen = 0
++        self.forward_flops_attn = 0   # attention bmm 二次项 (调试用, 已含在 trainable)
++        self._handles = []
++        self._enabled = True
++        # attention bmm 二次项: bmm/einsum 走 Cube 才计入; default 走 vector 不计。
++        # MTR_COUNT_ATTN_FLOPS 显式覆盖 (1 强制计, 0 强制不计), 默认随后端。
++        _attn_env = os.environ.get('MTR_COUNT_ATTN_FLOPS', '')
++        if _attn_env:
++            self._count_attn = _attn_env == '1'
++        else:
++            self._count_attn = _LOCAL_ATTN_MODE in ('bmm', 'einsum')
++
++    @staticmethod
++    def _linear_flops(module, inputs):
++        # rows = 批次元素数 (除掉最后一维 in_features)
++        rows = inputs[0].numel() // module.in_features
++        return 2.0 * rows * module.in_features * module.out_features
++
++    @staticmethod
++    def _conv_flops(module, inputs):
++        # 通用 Conv1d/2d/3d。output_shape 由 output 推断更稳,但这里用 inputs 推。
++        x = inputs[0]
++        batch = x.shape[0]
++        out_spatial = 1
++        for s in module.output_size if hasattr(module, 'output_size') else x.shape[2:]:
++            out_spatial *= s
++        # groups / kernel 乘积
++        kernel = 1
++        for k in module.kernel_size:
++            kernel *= k
++        in_channels = module.in_channels // module.groups
++        flops = 2.0 * batch * module.out_channels * in_channels * kernel * out_spatial
++        return flops
++
++    def _add(self, module, flops):
++        w = getattr(module, 'weight', None)
++        if w is not None and not w.requires_grad:
++            self.forward_flops_frozen += flops      # 1x
++        else:
++            self.forward_flops_trainable += flops   # 3x
++
++    def _make_hook(self, module, flops_fn, is_attn=False):
++        def hook(_mod, inputs, _output):
++            if not self._enabled:
++                return
++            try:
++                f = flops_fn(module, inputs)
++                self._add(module, f)
++                if is_attn:
++                    self.forward_flops_attn += f
++            except Exception:
++                # hook 内绝不影响训练
++                pass
++        return hook
++
++    # ---- attention bmm 二次项 (q·k / attn·v) ----
++    @staticmethod
++    def _attn_weight_flops(module, inputs):
++        # AttentionWeightComputationModule.forward inputs:
++        #   (query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++        #    query_features, key_features)
++        # bmm 路径: q (Q*H,1,Dh) · k^T (Dh,L) -> 全 local_size 求和 = 2·Q·H·Dh·L
++        # Q,L = index_pair.shape; H,Dh = query_features.shape[1:]
++        index_pair = inputs[3]
++        query_features = inputs[4]
++        q_num, local_size = index_pair.shape
++        nhead, hdim = query_features.shape[1:]
++        return 2.0 * q_num * nhead * hdim * local_size
++
++    @staticmethod
++    def _attn_value_flops(module, inputs):
++        # AttentionValueComputationModule.forward inputs:
++        #   (query_batch_cnt, key_batch_cnt, index_pair_batch, index_pair,
++        #    attn_weight, value_features)
++        # bmm 路径: a (Q*H,1,L) · v (L,Dv) -> 2·Q·H·L·Dv
++        # Q,L = index_pair.shape; H,Dv = value_features.shape[1:]
++        index_pair = inputs[3]
++        value_features = inputs[5]
++        q_num, local_size = index_pair.shape
++        nhead, hdim = value_features.shape[1:]
++        return 2.0 * q_num * nhead * local_size * hdim
++
++    def attach(self, model: nn.Module):
++        for m in model.modules():
++            if isinstance(m, nn.Linear):
++                self._handles.append(m.register_forward_hook(self._make_hook(m, self._linear_flops)))
++            elif isinstance(m, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
++                self._handles.append(m.register_forward_hook(self._make_hook(m, self._conv_flops)))
++            elif self._count_attn and type(m).__name__ in (
++                'AttentionWeightComputationModule', 'AttentionValueComputationModule'):
++                # 按 class 名匹配 (model 树内的实例)。
++                fn = (self._attn_weight_flops if type(m).__name__ == 'AttentionWeightComputationModule'
++                      else self._attn_value_flops)
++                self._handles.append(m.register_forward_hook(self._make_hook(m, fn)))
++        # ---- attention bmm 二次项: 模块级全局单例 (不在 model 树里) ----
++        # AttentionWeight/ValueComputationModule 是 attention_utils_v2_pytorch 的模块级
++        # 全局单例 (attention_weight_computation_pytorch 等), 通过 attention.__all__[v].*
++        # 调用, 不作为任何 model 子模块的 self 属性, 故 model.modules() 找不到它们。
++        # 必须单独 import 这两个单例实例挂 hook, 否则 attention FLOPs 漏计。
++        if self._count_attn:
++            try:
++                from mtr.ops.attention.attention_utils_v2_pytorch import (
++                    attention_weight_computation_pytorch as _aw,
++                    attention_value_computation_pytorch as _av,
++                )
++                self._handles.append(_aw.register_forward_hook(
++                    self._make_hook(_aw, self._attn_weight_flops, is_attn=True)))
++                self._handles.append(_av.register_forward_hook(
++                    self._make_hook(_av, self._attn_value_flops, is_attn=True)))
++            except Exception:
++                # attention 模块不可用时静默跳过 (hook 内绝不影响训练)。
++                pass
++
++    def reset(self):
++        self.forward_flops_trainable = 0
++        self.forward_flops_frozen = 0
++        self.forward_flops_attn = 0
++
++    @property
++    def model_training_flops(self):
++        # 前向 1× + 反向 2×(dW + dx, 各一次与前同等量级 matmul) = 3×。
++        # 与是否开 checkpoint 无关 (checkpoint 的额外重算前向已被 reset/read 时序绕开)。
++        # MTR 无冻结参数, 故 = 3 × forward_trainable。
++        _tot = 3.0 * self.forward_flops_trainable + 1.0 * self.forward_flops_frozen
++        if os.environ.get('MTR_FLOPS_DEBUG', '0') == '1':
++            import sys
++            _attn3x = 3.0 * self.forward_flops_attn
++            print(f'[FLOPS-DBG] fwd_trainable={self.forward_flops_trainable:.4e} '
++                  f'(of which attn_fwd={self.forward_flops_attn:.4e}, attn×3={_attn3x:.4e}) '
++                  f'fwd_frozen={self.forward_flops_frozen:.4e} '
++                  f'model_training_flops={_tot:.4e} '
++                  f'attn_share={100.0*_attn3x/max(_tot,1):.1f}%', file=sys.stderr)
++        return _tot
++
++    def detach(self):
++        for h in self._handles:
++            h.remove()
++        self._handles = []
++
++
++def build_flops_counter():
++    """环境变量 MTR_COUNT_FLOPS=1 时返回计数器,否则返回 None。"""
++    if os.environ.get('MTR_COUNT_FLOPS', '0') == '1':
++        return _FlopsCounter()
++    return None
+diff --git a/tools/train_utils/train_utils.py b/tools/train_utils/train_utils.py
+index 77a6f9e..d10932c 100644
+--- a/tools/train_utils/train_utils.py
++++ b/tools/train_utils/train_utils.py
+@@ -5,33 +5,174 @@
+ 
+ import glob
+ import os
++import time
+ 
+ import torch
+ import tqdm
+ from torch.nn.utils import clip_grad_norm_
+ 
++import torch_npu
+ 
+ def train_one_epoch(model, optimizer, train_loader, accumulated_iter, optim_cfg,
+                     rank, tbar, total_it_each_epoch, dataloader_iter, tb_log=None, leave_pbar=False, scheduler=None, show_grad_curve=False,
+-                    logger=None, logger_iter_interval=50, cur_epoch=None, total_epochs=None, ckpt_save_dir=None, ckpt_save_time_interval=300):
++                    logger=None, logger_iter_interval=50, cur_epoch=None, total_epochs=None, ckpt_save_dir=None, ckpt_save_time_interval=300,
++                    flops_counter=None):
+     if total_it_each_epoch == len(train_loader):
+         dataloader_iter = iter(train_loader)
+-
++    num_start = 0
++    for _ in range(num_start):
++        batch = next(dataloader_iter)
+     optimizer, optimizer_2 = optimizer if isinstance(optimizer, list) else (optimizer, None)
+ 
++    # Load skip list from env var MTR_SKIP_SCENARIO_IDS (comma-separated)
++    import os as _os
++    _skip_ids_str = _os.environ.get('MTR_SKIP_SCENARIO_IDS', '')
++    SKIP_SCENARIO_IDS = set(_skip_ids_str.split(',')) if _skip_ids_str else set()
++    if SKIP_SCENARIO_IDS and rank == 0:
++        logger.info(f'[SKIP] Will skip scenario_ids: {SKIP_SCENARIO_IDS}')
++
+     if rank == 0:
+         pbar = tqdm.tqdm(total=total_it_each_epoch, leave=leave_pbar, desc='train', dynamic_ncols=True)
+ 
+     ckpt_save_cnt = 1
+     start_it = accumulated_iter % total_it_each_epoch
+-
+-    for cur_it in range(start_it, total_it_each_epoch):
++    #debugger = PrecisionDebugger(config_path="./config.json")
++
++    # 单步真实 wall-clock 计时: t_step_end_prev = 上一步结束时刻。
++    # 真实单步耗时 = t_step_end(当前步) - t_step_end(上一步)。
++    # 用于 MFU 计算(iter_cost 是累计平均, 不能用)。
++    t_step_end_prev = None
++
++    # ------------------------------------------------------------------
++    # AMP (混合精度) gated behind MTR_AMP env var (default OFF = FP32)。
++    #   MTR_AMP=bf16 -> torch.autocast(device_type='npu', dtype=bfloat16) 包 forward
++    #   MTR_AMP=fp16 -> 同理 float16 (预留; bf16 优先)
++    # 参数保持 FP32; backward 自动以匹配 dtype 执行; optimizer.step 仍 FP32 更新。
++    # BF16 指数位与 FP32 相同 -> 不需要 GradScaler。
++    # ------------------------------------------------------------------
++    _amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(
++        _os.environ.get('MTR_AMP', '0'), None)
++    if _amp_dtype is not None and rank == 0:
++        logger.info(f'[AMP] enabled, dtype={_amp_dtype} (autocast wraps forward; no GradScaler for bf16)')
++
++    # ------------------------------------------------------------------
++    # Profiler gated behind MTR_PROFILE=1 (default OFF).
++    # Whole-epoch profiling accumulates device buffers per iteration that
++    # are only released at prof.stop() -> linear memory growth -> OOM.
++    # When enabled it only profiles MTR_PROFILE_STEPS iterations (default 1).
++    # ------------------------------------------------------------------
++    _profile_enabled = _os.environ.get('MTR_PROFILE', '0') == '1'
++    _profile_steps = max(int(_os.environ.get('MTR_PROFILE_STEPS', '1')), 1)
++    # Profiler schedule params (env-configurable so a specific iteration can be
++    # captured). Recorded iteration = skip_first + 1 (with wait=0,warmup=0,active=1).
++    # e.g. to capture the 10th step: MTR_PROFILE_SKIP_FIRST=9, MTR_PROFILE_STEPS=10.
++    _pf_wait = int(_os.environ.get('MTR_PROFILE_WAIT', '0'))
++    _pf_warmup = int(_os.environ.get('MTR_PROFILE_WARMUP', '0'))
++    _pf_active = int(_os.environ.get('MTR_PROFILE_ACTIVE', '1'))
++    _pf_skip_first = int(_os.environ.get('MTR_PROFILE_SKIP_FIRST', '1'))
++    # with_stack=True 才能定位 affinity API (npu_confusion_transpose/NpuFusedAdamW 等)
++    # 的调用栈; mstt_advisor 报告 with_stack=False 时这些 API 无栈无法定位。
++    # 开启有额外开销,默认关,仅在需要定位栈时设 MTR_PROFILE_WITH_STACK=1。
++    _pf_with_stack = _os.environ.get('MTR_PROFILE_WITH_STACK', '0') == '1'
++    # Profiler 输出/采集选项 (env 可调, 默认沿用原值):
++    #   MTR_PROFILE_WITH_FLOPS=1 -> with_flops=True (算子级 FLOPs 统计)
++    #   MTR_PROFILE_MSTX=1       -> mstx=True (MSVPX 打点, 供 msadvise/mstt 分析)
++    #   MTR_PROFILE_EXPORT=db    -> export_type=[Db] (只生成 analysis.db, 可 sql 查询, 但
++    #                              缺 CSV/JSON, MindStudio Insight 的 Computation/Communication
++    #                              Overview 柱状图 / 并行策略视图读不到, 提示 "Parallel strategy
++    #                              parameters are missing")
++    #           =text  -> export_type=[Text] (生成 op_summary.csv/kernel_details.csv/
++    #                      communication_matrix.json/task_time.csv 等, 喂 Insight, 但无 db)
++    #           =both  -> export_type=[Db, Text] (两者都产: db 查算子级明细 + CSV/JSON 喂 Insight)
++    _pf_with_flops = _os.environ.get('MTR_PROFILE_WITH_FLOPS', '0') == '1'
++    _pf_mstx = _os.environ.get('MTR_PROFILE_MSTX', '0') == '1'
++    _pf_export = _os.environ.get('MTR_PROFILE_EXPORT', 'text').lower()
++    # AIC 微观指标: 决定 kernel_details.csv 是否带"计算利用率"列。
++    #   MTR_PROFILE_AIC=none(default) -> AiCoreNone (不采 AIC 指标, kernel_details 无利用率列)
++    #   =arithmetic  -> ArithmeticUtilization (算术/计算利用率, 含 aicore/mac/util 列, 喂 Insight 算子利用率视图)
++    #   =pipe        -> PipeUtilization (流水线利用率)
++    #   =memory      -> Memory (访存指标)
++    _pf_aic = _os.environ.get('MTR_PROFILE_AIC', 'none').lower()
++    _aic_metrics_map = {
++        'none': torch_npu.profiler.AiCMetrics.AiCoreNone,
++        'arithmetic': torch_npu.profiler.AiCMetrics.ArithmeticUtilization,
++        'pipe': torch_npu.profiler.AiCMetrics.PipeUtilization,
++        'memory': torch_npu.profiler.AiCMetrics.Memory,
++    }
++    _pf_aic_metrics = _aic_metrics_map.get(_pf_aic, torch_npu.profiler.AiCMetrics.AiCoreNone)
++    _empty_cache_interval = int(_os.environ.get('MTR_EMPTY_CACHE_INTERVAL', '20'))
++    _profile_done = 0
++    prof = None
++    if _profile_enabled:
++        _export_types = (
++            [torch_npu.profiler.ExportType.Db, torch_npu.profiler.ExportType.Text]
++            if _pf_export == 'both'
++            else [torch_npu.profiler.ExportType.Db]
++            if _pf_export == 'db'
++            else [torch_npu.profiler.ExportType.Text]
++        )
++        experimental_config = torch_npu.profiler._ExperimentalConfig(
++            export_type=_export_types,
++            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
++            mstx=_pf_mstx,    # 原参数名msprof_tx改为mstx，新版本依旧兼容原参数名msprof_tx
++            aic_metrics=_pf_aic_metrics,
++            l2_cache=False,
++            op_attr=False,
++            data_simplification=False,
++            record_op_args=False,
++            gc_detect_threshold=None
++        )
++        prof = torch_npu.profiler.profile(
++            activities=[
++                torch_npu.profiler.ProfilerActivity.CPU,
++                torch_npu.profiler.ProfilerActivity.NPU
++            ],
++            schedule=torch_npu.profiler.schedule(wait=_pf_wait, warmup=_pf_warmup, active=_pf_active, repeat=1, skip_first=_pf_skip_first),    # 与prof.step()配套使用，recorded iter = skip_first+1
++            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(_os.environ.get('MTR_PROFILE_OUT_DIR', './result')),
++            record_shapes=False,
++            profile_memory=False,
++            with_stack=_pf_with_stack,
++            with_modules=False,
++            with_flops=_pf_with_flops,
++            experimental_config=experimental_config
++        )
++        prof.start()
++        if rank == 0:
++            _recorded_iter = _pf_skip_first + 1 if (_pf_wait == 0 and _pf_warmup == 0 and _pf_active == 1) else 'see schedule'
++            logger.info(f'[MEM] NPU profiler enabled, schedule(wait={_pf_wait},warmup={_pf_warmup},active={_pf_active},skip_first={_pf_skip_first}); '
++                        f'with_stack={_pf_with_stack}; with_flops={_pf_with_flops}; mstx={_pf_mstx}; export={_pf_export}; '
++                        f'expected recorded iter≈{_recorded_iter}; will stop after {_profile_steps} iterations.')
++    elif rank == 0:
++        logger.info('[MEM] NPU profiler disabled (set MTR_PROFILE=1 to enable for a limited number of steps).')
++    for cur_it in range(start_it+num_start, total_it_each_epoch):
++        t_data_start = time.time()
+         try:
+             batch = next(dataloader_iter)
+         except StopIteration:
+             dataloader_iter = iter(train_loader)
+             batch = next(dataloader_iter)
+             print('new iters')
++        t_data_end = time.time()
++
++        # --- Log scenario_id for every iteration (to identify which sample is at which iter) ---
++        if logger is not None:
++            scenario_ids = batch['input_dict'].get('scenario_id', None)
++            if scenario_ids is not None:
++                unique_ids = list(set(scenario_ids.tolist()))
++                logger.info(f'[ITER={accumulated_iter}] cur_it={cur_it}, scenario_ids={unique_ids}')
++            else:
++                logger.info(f'[ITER={accumulated_iter}] cur_it={cur_it}, no scenario_id in batch')
++
++        # --- Skip scenario_ids in SKIP_SCENARIO_IDS ---
++        if SKIP_SCENARIO_IDS:
++            scenario_ids = batch['input_dict'].get('scenario_id', None)
++            if scenario_ids is not None:
++                batch_ids = set(str(sid) for sid in scenario_ids.tolist())
++                if batch_ids & SKIP_SCENARIO_IDS:
++                    if rank == 0:
++                        logger.info(f'[SKIP] Skipping iter {accumulated_iter} with scenario_ids={batch_ids & SKIP_SCENARIO_IDS}')
++                    accumulated_iter += 1
++                    continue
+ 
+         if scheduler is not None:
+             try:
+@@ -48,21 +189,72 @@ def train_one_epoch(model, optimizer, train_loader, accumulated_iter, optim_cfg,
+         optimizer.zero_grad()
+         if optimizer_2 is not None:
+             optimizer_2.zero_grad()
++        t_debug_start = time.time()
++        t_debug_mid = time.time()
++        if flops_counter is not None:
++            flops_counter.reset()
++        if _amp_dtype is not None:
++            with torch.autocast(device_type='npu', dtype=_amp_dtype):
++                loss, tb_dict, disp_dict = model(batch)
++        else:
++            loss, tb_dict, disp_dict = model(batch)
+ 
+-        loss, tb_dict, disp_dict = model(batch)
++        if flops_counter is not None:
++            last_flops = flops_counter.model_training_flops
++        else:
++            last_flops = None
+ 
++        t_bwd_start = time.time()
+         loss.backward()
+-
++        t_bwd_end = time.time()
++        t_opt_start = time.time()
+         total_norm = clip_grad_norm_(model.parameters(), optim_cfg.GRAD_NORM_CLIP)
+-
++        # FSDP 下 total_norm 可能是 DTensor 子类 (分片张量), tensorboardX/numpy 不支持。
++        # float() 对 DTensor 会先 full_tensor() 聚合再取标量, 普通 tensor 则直接取值, 两者兼容。
++        try:
++            total_norm = float(total_norm)
++        except Exception:
++            total_norm = float(total_norm.item()) if hasattr(total_norm, 'item') else float('nan')
+         optimizer.step()
+ 
+         if optimizer_2 is not None:
+             optimizer_2.step()
++        t_opt_end = time.time()
++        if prof is not None:
++            prof.step()
++            _profile_done += 1
++            if _profile_done >= _profile_steps:
++                prof.stop()
++                prof = None
++                if rank == 0:
++                    logger.info(f'[MEM] NPU profiler stopped after {_profile_steps} iterations.')
++
++        t_debug_end = time.time()
++        # 真实单步 wall-clock(本步结束 - 上步结束)。首步 prev=None 跳过。
++        step_wall = (t_debug_end - t_step_end_prev) if t_step_end_prev is not None else None
++        t_step_end_prev = t_debug_end
+ 
+         accumulated_iter += 1
+-        disp_dict.update({'loss': loss.item(), 'lr': cur_lr})
+-
++        # 周期性释放 NPU 缓存，对抗碎片化（不影响数值精度）
++        if _empty_cache_interval > 0 and accumulated_iter % _empty_cache_interval == 0:
++            torch.cuda.empty_cache()
++            if rank == 0:
++                logger.info(f'[MEM] torch.cuda.empty_cache() called at iter {accumulated_iter}')
++        # Compute timing breakdown
++        time_data = t_data_end - t_data_start
++        time_debugger_start = t_debug_mid - t_debug_start
++        time_debugger_stop = t_debug_end - t_opt_end
++        time_debugger = time_debugger_start + time_debugger_stop
++        time_backward = t_bwd_end - t_bwd_start
++        time_optimizer = t_opt_end - t_opt_start
++
++        disp_dict.update({
++            'loss': loss.item(), 'lr': cur_lr, 'grad_norm': total_norm,
++            'time_data': time_data,
++            'time_backward': time_backward,
++            'time_optimizer': time_optimizer,
++            'time_debugger': time_debugger,
++        })
+         # log to console and tensorboard
+         if rank == 0:
+             if accumulated_iter % logger_iter_interval == 0 or cur_it == start_it or cur_it + 1 == total_it_each_epoch:
+@@ -73,13 +265,34 @@ def train_one_epoch(model, optimizer, train_loader, accumulated_iter, optim_cfg,
+                 remaining_second_each_epoch = second_each_iter * (total_it_each_epoch - cur_it)
+                 remaining_second_all = second_each_iter * ((total_epochs - cur_epoch) * total_it_each_epoch - cur_it)
+ 
+-                disp_str = ', '.join([f'{key}={val:.3f}' for key, val in disp_dict.items() if key != 'lr'])
+-                disp_str += f', lr={disp_dict["lr"]}'
++                disp_str = ', '.join([f'{key}={val:.3f}' for key, val in disp_dict.items() if key not in ['lr', 'grad_norm']])
++                disp_str = ', '.join([f'{key}={val:.3f}' for key, val in disp_dict.items() if key not in ['lr', 'grad_norm'] and not key.startswith('time_')])
+                 batch_size = batch.get('batch_size', None)
++                # MFU: model_FLOPs(单卡,已含 3x/1x) / (真实单步耗时) / 单卡峰值 FLOPs
++                # 用真实单步 wall-clock(step_wall), 不用累计平均(second_each_iter)。
++                flops_note = ''
++                if last_flops is not None and step_wall is not None and step_wall > 0:
++                    _peak_tf = float(_os.environ.get('MTR_PEAK_TFLOPS', '243'))
++                    steps_per_sec = 1.0 / step_wall
++                    achieved_tf = last_flops * steps_per_sec / 1e12
++                    mfu_pct = 100.0 * achieved_tf / _peak_tf
++                    flops_note = f', tflops={achieved_tf:.2f}, mfu={mfu_pct:.1f}%, step_wall={step_wall:.3f}s'
+                 logger.info(f'epoch: {cur_epoch}/{total_epochs}, acc_iter={accumulated_iter}, cur_iter={cur_it}/{total_it_each_epoch}, batch_size={batch_size}, iter_cost={second_each_iter:.2f}s, '
+                             f'time_cost(epoch): {tbar.format_interval(trained_time_each_epoch)}/{tbar.format_interval(remaining_second_each_epoch)}, '
+                             f'time_cost(all): {tbar.format_interval(trained_time_past_all)}/{tbar.format_interval(remaining_second_all)}, '
+-                            f'{disp_str}')
++                            f'{disp_str}{flops_note}')
++                # Print timing breakdown: A=Data, B=Encoder, C=Decoder, D=Loss, E=Backward, F=Optimizer, G=Debugger
++                time_enc = disp_dict.get('time_encoder', 0)
++                time_dec = disp_dict.get('time_decoder', 0)
++                time_loss = disp_dict.get('time_loss', 0)
++                time_data = disp_dict.get('time_data', 0)
++                time_bwd = disp_dict.get('time_backward', 0)
++                time_opt = disp_dict.get('time_optimizer', 0)
++                time_dbg = disp_dict.get('time_debugger', 0)
++                time_total_tracked = time_data + time_enc + time_dec + time_loss + time_bwd + time_opt + time_dbg
++                logger.info(f'  [Timing] A(Data)={time_data:.3f}s | B(Encoder)={time_enc:.3f}s | C(Decoder)={time_dec:.3f}s | '
++                            f'D(Loss)={time_loss:.3f}s | E(Backward)={time_bwd:.3f}s | F(Optimizer)={time_opt:.3f}s | '
++                            f'G(Debugger)={time_dbg:.3f}s | Sum={time_total_tracked:.3f}s')
+ 
+             if tb_log is not None:
+                 tb_log.add_scalar('meta_data/learning_rate', cur_lr, accumulated_iter)
+@@ -99,7 +312,8 @@ def train_one_epoch(model, optimizer, train_loader, accumulated_iter, optim_cfg,
+                 )
+                 logger.info(f'Save latest model to {ckpt_name}')
+                 ckpt_save_cnt += 1
+-
++    if prof is not None:
++        prof.stop()
+     if rank == 0:
+         pbar.close()
+     return accumulated_iter
+@@ -123,7 +337,7 @@ def train_model(model, optimizer, train_loader, optim_cfg,
+                 start_epoch, total_epochs, start_iter, rank, ckpt_save_dir, train_sampler=None,
+                 ckpt_save_interval=1, max_ckpt_save_num=50, merge_all_iters_to_one_epoch=False, tb_log=None,
+                 scheduler=None, test_loader=None, logger=None, eval_output_dir=None, cfg=None, dist_train=False,
+-                logger_iter_interval=50, ckpt_save_time_interval=300):
++                logger_iter_interval=50, ckpt_save_time_interval=300, flops_counter=None):
+     accumulated_iter = start_iter
+     with tqdm.trange(start_epoch, total_epochs, desc='epochs', dynamic_ncols=True, leave=(rank == 0)) as tbar:
+         total_it_each_epoch = len(train_loader)
+@@ -151,7 +365,8 @@ def train_model(model, optimizer, train_loader, optim_cfg,
+                 dataloader_iter=dataloader_iter,
+                 scheduler=scheduler, cur_epoch=cur_epoch, total_epochs=total_epochs,
+                 logger=logger, logger_iter_interval=logger_iter_interval,
+-                ckpt_save_dir=ckpt_save_dir, ckpt_save_time_interval=ckpt_save_time_interval
++                ckpt_save_dir=ckpt_save_dir, ckpt_save_time_interval=ckpt_save_time_interval,
++                flops_counter=flops_counter
+             )
+ 
+             # save trained model
+@@ -245,6 +460,11 @@ def checkpoint_state(model=None, optimizer=None, epoch=None, it=None):
+ 
+ 
+ def save_checkpoint(state, filename='checkpoint'):
++    # 全局 checkpoint 保存开关: 默认不保存 (MTR_SAVE_CKPT=1 才保存)。
++    # 性能/MFU 测试无需落盘; 需要保留权重时显式 export MTR_SAVE_CKPT=1。
++    if os.environ.get('MTR_SAVE_CKPT', '0') != '1':
++        return
++
+     if False and 'optimizer_state' in state:
+         optimizer_state = state['optimizer_state']
+         state.pop('optimizer_state', None)

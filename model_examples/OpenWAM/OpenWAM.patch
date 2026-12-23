@@ -1,0 +1,366 @@
+diff --git a/openwam/model/action_backbone/components.py b/openwam/model/action_backbone/components.py
+index c59a578..a79c1f1 100644
+--- a/openwam/model/action_backbone/components.py
++++ b/openwam/model/action_backbone/components.py
+@@ -13,6 +13,7 @@ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ from torch import Tensor
++from torch_npu import npu_rms_norm
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -20,8 +21,8 @@ logger = logging.getLogger(__name__)
+ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
+     """Sinusoidal positional embedding for timestep conditioning."""
+     sinusoid = torch.outer(
+-        position.type(torch.float64),
+-        torch.pow(10000, -torch.arange(dim // 2, dtype=torch.float64, device=position.device).div(dim // 2)),
++        position.float(),
++        torch.pow(10000, -torch.arange(dim // 2, dtype=torch.float32, device=position.device).div(dim // 2)),
+     )
+     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
+     return x.to(position.dtype)
+@@ -38,8 +39,9 @@ def precompute_freqs_cis_1d(head_dim: int, max_len: int = 1024, theta: float = 1
+         up to 1024 steps (e.g., ~3.5s at 300Hz or ~7s at 150Hz).
+     """
+     assert head_dim % 2 == 0, f"head_dim must be even for RoPE, got {head_dim}"
+-    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).double() / head_dim))
+-    freqs = torch.outer(torch.arange(max_len).double(), freqs)
++    # 规避AICPU，采用fp32计算。
++    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
++    freqs = torch.outer(torch.arange(max_len).float(), freqs)
+     return torch.polar(torch.ones_like(freqs), freqs)
+ 
+ 
+@@ -56,7 +58,7 @@ def rope_apply_1d(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+     Returns:
+         Rotated tensor with the same dtype and shape as ``x``.
+     """
+-    x_c = torch.view_as_complex(x.to(torch.float64).reshape(*x.shape[:-1], -1, 2))
++    x_c = torch.view_as_complex(x.to(torch.float32).reshape(*x.shape[:-1], -1, 2))
+     freqs = freqs.to(x_c.device).view(1, 1, x_c.shape[-2], x_c.shape[-1])
+     return torch.view_as_real(x_c * freqs).flatten(-2).to(x.dtype)
+ 
+@@ -70,9 +72,7 @@ class RMSNorm(nn.Module):
+         self.weight = nn.Parameter(torch.ones(dim))
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        dtype = x.dtype
+-        normed = x.float() * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
+-        return normed.to(dtype) * self.weight
++        return npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
+ 
+ 
+ class TimestepEmbedding(nn.Module):
+diff --git a/openwam/model/action_backbone/separate_action_dit.py b/openwam/model/action_backbone/separate_action_dit.py
+index db5f4fa..c018d17 100644
+--- a/openwam/model/action_backbone/separate_action_dit.py
++++ b/openwam/model/action_backbone/separate_action_dit.py
+@@ -47,6 +47,7 @@ from openwam.model.action_backbone.components import (
+     precompute_freqs_cis_1d,
+     rope_apply_1d,
+ )
++from torch_npu import npu_fusion_attention
+ from openwam.model.video_backbone.wan.shared.core.gradient.gradient_checkpoint import gradient_checkpoint_forward
+ 
+ if TYPE_CHECKING:
+@@ -164,16 +165,23 @@ class BridgeCrossAttention(nn.Module):
+         k = self.norm_k(self.k(x_video))
+         v = self.v(x_video)
+ 
+-        q = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
+-        k = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
+-        v = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
+         if ctx_mask is None:
+-            x = get_attention_fn()(q, k, v)
++            q_b = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
++            k_b = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
++            v_b = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
++            x = get_attention_fn()(q_b, k_b, v_b).transpose(1, 2)  # -> BSND
+         else:
++            q_b = rearrange(q, "b s (n d) -> b s n d", n=self.num_heads)
++            k_b = rearrange(k, "b s (n d) -> b s n d", n=self.num_heads)
++            v_b = rearrange(v, "b s (n d) -> b s n d", n=self.num_heads)
++            ctx_mask = ~ctx_mask
+             if ctx_mask.dim() == 3:
+                 ctx_mask = ctx_mask.unsqueeze(1)
+-            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask)
+-        x = rearrange(x, "b n s d -> b s (n d)", n=self.num_heads)
++            x = npu_fusion_attention(
++                q_b, k_b, v_b, self.num_heads, "BSND",
++                atten_mask=ctx_mask, scale=q_b.shape[-1] ** -0.5,
++            )[0]
++        x = rearrange(x, "b s n d -> b s (n d)", n=self.num_heads)
+         return self.o(x)
+ 
+ 
+diff --git a/openwam/model/architectures/dual_system/mot_driver.py b/openwam/model/architectures/dual_system/mot_driver.py
+index 7f126c2..6f4b312 100644
+--- a/openwam/model/architectures/dual_system/mot_driver.py
++++ b/openwam/model/architectures/dual_system/mot_driver.py
+@@ -16,9 +16,9 @@ import copy
+ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+ import torch
+-import torch.nn.functional as F
+ from einops import rearrange
+ from torch import Tensor
++from torch_npu import npu_fusion_attention
+ 
+ from openwam.model.architectures.utils.common import compute_video_tokens_per_frame
+ from openwam.model.architectures.utils.mask_modes import (
+@@ -29,6 +29,7 @@ from openwam.model.architectures.utils.mask_modes import (
+     widen_mask_for_prefix_kv,
+ )
+ 
++
+ if TYPE_CHECKING:
+     from openwam.model.action_backbone.base import ActionDiTBackbone
+     from openwam.model.architectures.base import ActionState
+@@ -136,11 +137,17 @@ class DualSystemMoTDriver:
+         optional bool ``attn_mask`` (True = keep) can be honored.
+         """
+         n = self.num_heads
+-        q = rearrange(q_cat, "b s (n d) -> b n s d", n=n)
+-        k = rearrange(k_cat, "b s (n d) -> b n s d", n=n)
+-        v = rearrange(v_cat, "b s (n d) -> b n s d", n=n)
+-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+-        return rearrange(out, "b n s d -> b s (n d)", n=n)
++        q = rearrange(q_cat, "b s (n d) -> b s n d", n=n)
++        k = rearrange(k_cat, "b s (n d) -> b s n d", n=n)
++        v = rearrange(v_cat, "b s (n d) -> b s n d", n=n)
++        if attn_mask is not None:
++            attn_mask = ~attn_mask
++            if attn_mask.dim() == 3:
++                attn_mask = attn_mask.unsqueeze(1)
++        out = npu_fusion_attention(
++            q, k, v, n, "BSND", atten_mask=attn_mask, scale=q.shape[-1] ** -0.5
++        )[0]
++        return rearrange(out, "b s n d -> b s (n d)", n=n)
+ 
+     # ------------------------------------------------------------------
+     # Per-layer step
+diff --git a/openwam/model/video_backbone/wan/action_tokens.py b/openwam/model/video_backbone/wan/action_tokens.py
+index 83208e7..c210240 100644
+--- a/openwam/model/video_backbone/wan/action_tokens.py
++++ b/openwam/model/video_backbone/wan/action_tokens.py
+@@ -103,8 +103,9 @@ def extend_freqs_with_shared_tokens(freqs: Tensor, n_action_tokens: int, n_state
+ 
+ def build_1d_action_freqs(freqs: Tensor, n_action_tokens: int, theta: float = 10000.0) -> Tensor:
+     head_dim = int(freqs.shape[-1]) * 2
+-    positions = torch.arange(n_action_tokens, dtype=torch.float64, device=freqs.device)
+-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float64, device=freqs.device) / head_dim))
++    # 规避AICPU，采用fp32计算。
++    positions = torch.arange(n_action_tokens, dtype=torch.float32, device=freqs.device)
++    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=freqs.device) / head_dim))
+     angles = torch.outer(positions, inv_freq)
+     action_freqs = torch.polar(torch.ones_like(angles), angles).view(n_action_tokens, 1, -1)
+     return action_freqs.to(dtype=freqs.dtype)
+@@ -112,8 +113,8 @@ def build_1d_action_freqs(freqs: Tensor, n_action_tokens: int, theta: float = 10
+ 
+ def build_1d_state_freqs(freqs: Tensor, n_state_tokens: int, theta: float = 10000.0) -> Tensor:
+     head_dim = int(freqs.shape[-1]) * 2
+-    positions = torch.arange(n_state_tokens, dtype=torch.float64, device=freqs.device)
+-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float64, device=freqs.device) / head_dim))
++    positions = torch.arange(n_state_tokens, dtype=torch.float32, device=freqs.device)
++    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=freqs.device) / head_dim))
+     angles = torch.outer(positions, inv_freq)
+     state_freqs = torch.polar(torch.ones_like(angles), angles).view(n_state_tokens, 1, -1)
+     return state_freqs.to(dtype=freqs.dtype)
+diff --git a/openwam/model/video_backbone/wan/models/dit.py b/openwam/model/video_backbone/wan/models/dit.py
+index 37aabb1..1762c4b 100644
+--- a/openwam/model/video_backbone/wan/models/dit.py
++++ b/openwam/model/video_backbone/wan/models/dit.py
+@@ -5,6 +5,7 @@ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ from einops import rearrange
++from torch_npu import npu_fusion_attention, npu_rms_norm
+ 
+ from openwam.model.video_backbone.wan.camera_controller import SimpleAdapter
+ from openwam.model.video_backbone.wan.shared.core.gradient import gradient_checkpoint_forward
+@@ -53,11 +54,17 @@ def flash_attention(
+     # FA2/FA3/sage are CUDA half-precision kernels; they raise on anything else.
+     fused_ok = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
+     if compatibility_mode or attn_mask is not None or not fused_ok:
+-        q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
+-        k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
+-        v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
+-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+-        x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
++        q_b = rearrange(q, "b s (n d) -> b s n d", n=num_heads)
++        k_b = rearrange(k, "b s (n d) -> b s n d", n=num_heads)
++        v_b = rearrange(v, "b s (n d) -> b s n d", n=num_heads)
++        if attn_mask is not None:
++            attn_mask = ~attn_mask
++            if attn_mask.dim() == 3:
++                attn_mask = attn_mask.unsqueeze(1)
++        x = npu_fusion_attention(
++            q_b, k_b, v_b, num_heads, "BSND", atten_mask=attn_mask, scale=q_b.shape[-1] ** -0.5
++        )[0]
++        x = rearrange(x, "b s n d -> b s (n d)", n=num_heads)
+     elif FLASH_ATTN_3_AVAILABLE:
+         q = rearrange(q, "b s (n d) -> b s n d", n=num_heads)
+         k = rearrange(k, "b s (n d) -> b s n d", n=num_heads)
+@@ -93,8 +100,8 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
+ 
+ def sinusoidal_embedding_1d(dim, position):
+     sinusoid = torch.outer(
+-        position.type(torch.float64),
+-        torch.pow(10000, -torch.arange(dim // 2, dtype=torch.float64, device=position.device).div(dim // 2)),
++        position.float(),
++        torch.pow(10000, -torch.arange(dim // 2, dtype=torch.float32, device=position.device).div(dim // 2)),
+     )
+     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
+     return x.to(position.dtype)
+@@ -109,8 +116,8 @@ def precompute_freqs_cis_3d(dim: int, end: int = 1024, theta: float = 10000.0):
+ 
+ 
+ def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
+-    # 1d rope precompute
+-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].double() / dim))
++    # 规避AICPU，采用fp32计算。
++    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+     freqs = torch.outer(torch.arange(end, device=freqs.device), freqs)
+     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # complex64
+     return freqs_cis
+@@ -118,7 +125,7 @@ def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
+ 
+ def rope_apply(x, freqs, num_heads):
+     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2))
++    x_out = torch.view_as_complex(x.to(torch.float32).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2))
+     x_out = torch.view_as_real(x_out * freqs).flatten(2)
+     return x_out.to(x.dtype)
+ 
+@@ -129,12 +136,8 @@ class RMSNorm(nn.Module):
+         self.eps = eps
+         self.weight = nn.Parameter(torch.ones(dim))
+ 
+-    def norm(self, x):
+-        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+-
+     def forward(self, x):
+-        dtype = x.dtype
+-        return self.norm(x.float()).to(dtype) * self.weight
++        return npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
+ 
+ 
+ class AttentionModule(nn.Module):
+diff --git a/openwam/model/video_backbone/wan/models/text_encoder.py b/openwam/model/video_backbone/wan/models/text_encoder.py
+index 75559db..ce93f74 100644
+--- a/openwam/model/video_backbone/wan/models/text_encoder.py
++++ b/openwam/model/video_backbone/wan/models/text_encoder.py
+@@ -8,6 +8,7 @@ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ from transformers import AutoTokenizer
++from torch_npu import npu_rms_norm
+ 
+ 
+ def fp16_clamp(x):
+@@ -30,10 +31,7 @@ class T5LayerNorm(nn.Module):
+         self.weight = nn.Parameter(torch.ones(dim))
+ 
+     def forward(self, x):
+-        x = x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
+-        if self.weight.dtype in [torch.float16, torch.bfloat16]:
+-            x = x.type_as(self.weight)
+-        return self.weight * x
++        return npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
+ 
+ 
+ class T5Attention(nn.Module):
+diff --git a/openwam/train/openwam_trainer.py b/openwam/train/openwam_trainer.py
+index 2f8b3a5..092e1f4 100644
+--- a/openwam/train/openwam_trainer.py
++++ b/openwam/train/openwam_trainer.py
+@@ -29,6 +29,8 @@ import os
+ import torch
+ from omegaconf import DictConfig
+ 
++LOG_STEP_TIMING = os.environ.get("OPENWAM_LOG_STEP_TIMING", "0") == "1"
++
+ from openwam.train.utils.checkpointing import (
+     compute_resume_position,
+     finalize_keep_weights_only,
+@@ -618,14 +620,15 @@ class OpenWAMTrainer:
+                 log_dict[f"train/loss_{name}"] = metrics[key]
+             wandb_run.log(log_dict, step=global_step)
+ 
+-        if not debug:
++        if not (debug or LOG_STEP_TIMING):
+             return
+         is_main = self.accelerator is None or self.accelerator.is_main_process
+         if not is_main:
+             return
+         loss_parts = " ".join(f"{name}={metrics[key]:.6f}" for name, key in labels)
++        tag = "debug" if debug else "perf"
+         msg = (
+-            f"[debug][step {global_step:04d} opt {opt_step:04d}] "
++            f"[{tag}][step {global_step:04d} opt {opt_step:04d}] "
+             f"loss={loss_total:.6f} video={loss_video:.6f} {loss_parts} "
+             f"grad_norm={grad_norm:.6f} lr={lr:.3e} epoch={epoch} "
+             f"steps_per_sec={steps_per_sec:.3f}"
+diff --git a/scripts/train.py b/scripts/train.py
+index 57e59fe..89e37b4 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -8,6 +8,17 @@ gradient accumulation/clipping, optimizer offload) from cfg.training
+ (e.g. select the ZeRO stage via ``training.zero_stage=1``).
+ """
+ 
++import gc
++
++gc.disable()
++
++try:
++    import torch_npu  # noqa: F401
++
++    from torch_npu.contrib import transfer_to_npu  # noqa: F401
++except ImportError:  # pragma: no cover - non-Ascend host
++    pass
++
+ import faulthandler
+ import logging
+ import os
+diff --git a/scripts/train.sh b/scripts/train.sh
+index 7444df5..505078c 100755
+--- a/scripts/train.sh
++++ b/scripts/train.sh
+@@ -20,6 +20,15 @@
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ 
++if command -v npu-smi > /dev/null 2>&1; then
++    export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++    export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
++    export WANDB_MODE="${WANDB_MODE:-offline}"
++fi
++
++export CPU_AFFINITY_CONF=1
++export TOKENIZERS_PARALLELISM=false
++
+ # ── Quiet logging defaults ──
+ # Force NCCL_DEBUG to WARN to suppress the per-channel/per-rank INFO spam
+ # (RingP2P, comm init, topology probes) that buries training progress. We
+@@ -33,7 +42,17 @@ fi
+ 
+ # ── GPU / Node topology ──
+ # Priority: explicit override > cloud scheduler vars (HOST_GPU_NUM/HOST_NUM) > auto-detect.
+-NPROC_PER_NODE="${NPROC_PER_NODE:-${HOST_GPU_NUM:-$(nvidia-smi -L 2>/dev/null | wc -l)}}"
++_detect_accelerators() {
++    local n=0
++    n="$({ nvidia-smi -L 2>/dev/null || true; } | wc -l)"
++    if [[ "${n}" -gt 0 ]]; then printf '%s' "${n}"; return 0; fi
++    n="$({ npu-smi info -l 2>/dev/null || true; } | awk -F: '/Total Count/{gsub(/[^0-9]/, "", $2); print $2; exit}')"
++    if [[ -n "${n}" && "${n}" -gt 0 ]]; then printf '%s' "${n}"; return 0; fi
++    n="$({ ls -1 /dev/davinci[0-9]* 2>/dev/null || true; } | wc -l)"
++    printf '%s' "${n}"
++}
++
++NPROC_PER_NODE="${NPROC_PER_NODE:-${HOST_GPU_NUM:-$(_detect_accelerators)}}"
+ NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
+ NNODES="${NNODES:-${HOST_NUM:-${WORLD_SIZE:-1}}}"
+ NODE_RANK="${NODE_RANK:-${RANK:-0}}"

@@ -1,0 +1,359 @@
+diff --git a/recipes/alpamayo2_sft/models/trainable_alpamayo2_super.py b/recipes/alpamayo2_sft/models/trainable_alpamayo2_super.py
+index 52e6afd..4c04a16 100644
+--- a/recipes/alpamayo2_sft/models/trainable_alpamayo2_super.py
++++ b/recipes/alpamayo2_sft/models/trainable_alpamayo2_super.py
+@@ -6,6 +6,7 @@
+ from contextlib import nullcontext
+ from dataclasses import dataclass
+ import json
++import os
+ from pathlib import Path
+ from typing import Any, Self
+
+@@ -21,6 +22,33 @@
+ from alpamayo2_super.models.utils import IGNORE_INDEX, compute_next_token_loss, fuse_traj_tokens
+
+
++def _down_proj_sac_contexts(hidden_size, intermediate_size, layer_idx, reported):
++    """Cache only down-projection mm outputs; never cache parameter gather operations."""
++    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
++
++    def policy(ctx, op, *args, **kwargs):
++        is_down_proj = (
++            op in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default)
++            and len(args) >= 2
++            and args[0].ndim >= 2 and args[1].ndim == 2
++            and args[0].shape[-1] == intermediate_size
++            and tuple(args[1].shape) == (intermediate_size, hidden_size)
++        )
++        if is_down_proj:
++            if ctx.is_recompute and not reported[0]:
++                reported[0] = True
++                if os.environ.get("RANK", "0") == "0":
++                    print("DOWN_PROJ_SAC_REPLAY " + json.dumps({
++                        "layer": layer_idx,
++                        "cached_output_shape": list(args[0].shape[:-1]) + [hidden_size],
++                        "cached_output_bytes": args[0].numel() // intermediate_size * hidden_size * args[0].element_size(),
++                    }), flush=True)
++            return CheckpointPolicy.MUST_SAVE
++        return CheckpointPolicy.PREFER_RECOMPUTE
++
++    return create_selective_checkpoint_contexts(policy)
++
++
+ @dataclass
+ class Alpamayo2SuperSFTOutput(ModelOutput):
+     """Training output with separate trajectory and text losses."""
+@@ -34,9 +62,15 @@ class Alpamayo2SuperSFTOutput(ModelOutput):
+ class TrainableAlpamayo2Super(Alpamayo2Super):
+     """Add VLM and expert SFT behavior to Alpamayo 2 Super."""
+ 
+-    def __init__(self, config, training_stage: str = "vlm") -> None:
++    def __init__(
++        self,
++        config,
++        training_stage: str = "vlm",
++        sparse_vlm_loss: bool = False,
++    ) -> None:
+         super().__init__(config)
+         self.set_training_stage(training_stage)
++        self.sparse_vlm_loss = sparse_vlm_loss
+ 
+     @classmethod
+     def from_pretrained(
+@@ -122,6 +156,72 @@
+     ) -> None:
+         """Enable checkpointing on the nested VLM."""
+         self.vlm.gradient_checkpointing_enable(gradient_checkpointing_kwargs)
++        self._configure_down_proj_sac(gradient_checkpointing_kwargs)
++
++    def _configure_down_proj_sac(self, gradient_checkpointing_kwargs):
++        """Optionally preserve one expensive, narrow MLP output per selected text layer."""
++        raw_count = os.environ.get("ALPAMAYO_SAVE_DOWN_PROJ_LAST_N")
++        if raw_count is None:
++            return
++        import logging
++
++        def warn_sac(message, *args):
++            if os.environ.get("RANK", "0") == "0":
++                logging.getLogger(__name__).warning("Down-projection SAC: " + message, *args)
++
++        if self.training_stage != "vlm":
++            warn_sac("ignoring ALPAMAYO_SAVE_DOWN_PROJ_LAST_N outside Stage 1 VLM training")
++            return
++        count = int(raw_count)
++        if count < 0:
++            raise ValueError("ALPAMAYO_SAVE_DOWN_PROJ_LAST_N must be non-negative")
++        if count == 0:
++            return
++        layers = [module for module in self.vlm.modules()
++                  if type(module).__name__ == "Qwen3VLTextDecoderLayer"]
++        if not layers:
++            warn_sac("no supported text Decoder layers found; keeping normal checkpointing")
++            return
++        indices = [getattr(getattr(layer, "self_attn", None), "layer_idx", None) for layer in layers]
++        if any(type(index) is not int for index in indices) or sorted(indices) != list(range(len(layers))):
++            warn_sac("text Decoder layer indices are not contiguous; keeping normal checkpointing")
++            return
++        layers = sorted(layers, key=lambda module: module.self_attn.layer_idx)
++        if count > len(layers):
++            warn_sac("requested %s layers, but only %s are available; caching all available layers",
++                     count, len(layers))
++        count = min(count, len(layers))
++        kwargs = dict(gradient_checkpointing_kwargs or {})
++        if kwargs.get("use_reentrant") is not False or "context_fn" in kwargs:
++            raise ValueError("Output-only SAC requires use_reentrant=False and no existing context_fn")
++        selected = layers[-count:]
++        specs = []
++        for layer in selected:
++            if not getattr(layer, "gradient_checkpointing", False):
++                warn_sac("a selected layer has checkpointing disabled; keeping normal checkpointing")
++                return
++            down_proj = getattr(getattr(layer, "mlp", None), "down_proj", None)
++            hidden_size = getattr(down_proj, "out_features", None)
++            intermediate_size = getattr(down_proj, "in_features", None)
++            if any(type(size) is not int or size <= 0 for size in (hidden_size, intermediate_size)):
++                warn_sac("a selected layer has an unsupported down_proj; keeping normal checkpointing")
++                return
++            specs.append((layer, hidden_size, intermediate_size))
++        from functools import partial
++        from torch.utils.checkpoint import checkpoint
++
++        for layer, hidden_size, intermediate_size in specs:
++            context_fn = partial(
++                _down_proj_sac_contexts, hidden_size, intermediate_size,
++                layer.self_attn.layer_idx, [False],
++            )
++            layer._gradient_checkpointing_func = partial(checkpoint, context_fn=context_fn, **kwargs)
++        if os.environ.get("RANK", "0") == "0":
++            print("DOWN_PROJ_SAC_POLICY " + json.dumps({
++                "save_down_proj_layers": [layer.self_attn.layer_idx for layer in selected],
++                "checkpointed_text_layers": len(layers),
++                "cached_ops": ["aten.mm.default", "aten.matmul.default"],
++            }), flush=True)
+
+     def gradient_checkpointing_disable(self) -> None:
+         """Disable checkpointing on the nested VLM."""
+@@ -159,6 +259,9 @@ class TrainableAlpamayo2Super(Alpamayo2Super):
+         if labels_mask is not None:
+             labels = torch.where(labels_mask, labels, IGNORE_INDEX)
+ 
++        if self.training and getattr(self, "sparse_vlm_loss", False):
++            return self._forward_vlm_sparse_loss(tokenized_data, labels)
++
+         outputs = self.vlm(**tokenized_data, use_cache=False)
+         logits = outputs.logits
+         cap = float(getattr(self.config, "logit_cap", 0.0))
+@@ -185,6 +288,78 @@ class TrainableAlpamayo2Super(Alpamayo2Super):
+             others_ce=other_loss.detach(),
+         )
+ 
++    def _forward_vlm_sparse_loss(
++        self,
++        tokenized_data: dict[str, Any],
++        labels: torch.Tensor,
++    ) -> Alpamayo2SuperSFTOutput:
++        """Project only supervised next-token positions during VLM training."""
++        backbone_outputs = self.vlm.model(
++            **tokenized_data, use_cache=False, return_dict=True
++        )
++        hidden_states = backbone_outputs.last_hidden_state
++        targets = labels[:, 1:]
++        valid = targets != IGNORE_INDEX
++        selected_hidden = hidden_states[:, :-1, :][valid]
++        selected_targets = targets[valid]
++
++        # Call the head on every rank, including empty-label batches, so that
++        # ZeRO-3 hooks and the parameter gradient graph stay consistent.
++        empty = selected_hidden.shape[0] == 0
++        if empty:
++            selected_hidden = hidden_states[:, :1, :].reshape(
++                -1, hidden_states.shape[-1]
++            )
++        # Invoke the module, rather than F.linear(weight), to retain ZeRO hooks.
++        logits = self.vlm.get_output_embeddings()(selected_hidden)
++        cap = float(getattr(self.config, "logit_cap", 0.0))
++        if cap > 0.0:
++            logits = cap * torch.tanh(logits / cap)
++
++        if empty:
++            zero = logits.float().sum() * 0.0
++            future_traj_loss = zero
++            other_loss = zero
++        else:
++            per_token_loss = torch.nn.functional.cross_entropy(
++                logits.float(), selected_targets, reduction="none"
++            )
++            traj_ids = self.config.traj_ids
++            is_traj = (
++                (
++                    (selected_targets >= traj_ids["future_id0"])
++                    & (
++                        selected_targets
++                        < traj_ids["future_id0"] + self.config.future_vocab_size
++                    )
++                )
++                | (selected_targets == traj_ids["future_start"])
++                | (selected_targets == traj_ids["future_end"])
++            )
++            traj_weights = is_traj.to(per_token_loss.dtype)
++            other_weights = (~is_traj).to(per_token_loss.dtype)
++            future_traj_loss = torch.nan_to_num(
++                (per_token_loss * traj_weights).sum()
++                / traj_weights.sum().clamp_min(1),
++                nan=0.0,
++            )
++            other_loss = torch.nan_to_num(
++                (per_token_loss * other_weights).sum()
++                / other_weights.sum().clamp_min(1),
++                nan=0.0,
++            )
++
++        future_traj_loss = future_traj_loss * self.config.loss_weights.get(
++            "future_traj", 1.0
++        )
++        other_loss = other_loss * self.config.loss_weights.get("others", 1.0)
++        return Alpamayo2SuperSFTOutput(
++            loss=future_traj_loss + other_loss,
++            logits=None,
++            future_traj_ce=future_traj_loss.detach(),
++            others_ce=other_loss.detach(),
++        )
++
+     def _forward_expert(
+         self,
+         tokenized_data: dict[str, Any],
+diff --git a/recipes/alpamayo2_sft/train_hf.py b/recipes/alpamayo2_sft/train_hf.py
+index 6504e23..b48d394 100644
+--- a/recipes/alpamayo2_sft/train_hf.py
++++ b/recipes/alpamayo2_sft/train_hf.py
+@@ -5,13 +5,13 @@
+ 
+ from copy import deepcopy
+ from pathlib import Path
++import time
+ 
+ import hydra
+-from hydra.core.hydra_config import HydraConfig
+ from hydra.utils import instantiate
+-from omegaconf import DictConfig, OmegaConf, open_dict
++from omegaconf import DictConfig, OmegaConf
+ import torch
+-from transformers import set_seed
++from transformers import TrainerCallback, set_seed
+ import wandb
+ 
+ from alpamayo2_super.common import logging
+@@ -23,6 +23,49 @@ setup_logging()
+ logger = logging.RankedLogger(__name__, rank_zero_only=True)
+ 
+ 
++class StepMetricsCallback(TrainerCallback):
++    """Log global samples per second every ``interval`` optimizer steps (and on the last step)."""
++
++    def __init__(self, interval=10):
++        self.interval = interval
++        self.last_time = None
++        self.last_step = 0
++
++    def on_train_begin(self, args, state, control, **kwargs):
++        self.last_time = time.perf_counter()
++        self.last_step = state.global_step
++
++    def on_step_end(self, args, state, control, **kwargs):
++        step = state.global_step
++        if step <= self.last_step:
++            return
++
++        if step % self.interval != 0 and step != state.max_steps:
++            return
++
++        now = time.perf_counter()
++        elapsed = now - self.last_time
++        steps = step - self.last_step
++
++        samples_per_step = (
++            args.per_device_train_batch_size
++            * args.world_size
++            * args.gradient_accumulation_steps
++        )
++
++        sps = steps * samples_per_step / elapsed if elapsed > 0 else 0.0
++
++        if state.is_world_process_zero:
++            logger.info(
++                "TRAIN_METRICS {'step': %s, 'interval_steps': %s, "
++                "'elapsed_seconds': %.2f, 'avg_sps': %.4f}",
++                step, steps, elapsed, sps,
++            )
++
++        self.last_time = now
++        self.last_step = step
++
++
+ def init_wandb(config: DictConfig, output_dir: Path) -> None:
+     """Initialize W&B, resuming the run id saved in a prior output_dir if present."""
+     if config.wandb.key is not None:
+@@ -80,6 +123,8 @@ def train(config: DictConfig) -> None:
+         instantiate(callback, _convert_="partial") for callback in config.callbacks.values()
+     ]
+ 
++    callbacks.append(StepMetricsCallback())
++
+     trainer = Alpamayo2SuperTrainer(
+         model=model,
+         args=training_args,
+@@ -93,10 +138,6 @@ def train(config: DictConfig) -> None:
+     if trainer.is_world_process_zero():
+         output_dir = Path(config.paths.output_dir)
+         output_dir.mkdir(parents=True, exist_ok=True)
+-        with open_dict(config):
+-            config.hydra = {
+-                key: HydraConfig.get()[key] for key in HydraConfig.get() if key != "runtime"
+-            }
+         # Keep the API key out of the persisted config; Hydra still records CLI
+         # overrides verbatim, so prefer `wandb login` over `wandb.key=...`.
+         save_config = deepcopy(config)
+@@ -117,4 +158,8 @@ def train(config: DictConfig) -> None:
+ 
+ 
+ if __name__ == "__main__":
++    import torch_npu  # Registers the NPU backend.
++    from mx_driving.patcher import Patcher, QWen3VLNPU
++
++    Patcher().add(QWen3VLNPU).apply()
+     train()
+diff --git a/recipes/alpamayo2_sft/configs/deepspeed/zero3.json b/recipes/alpamayo2_sft/configs/deepspeed/zero3.json
+index 27d19cf..07631eb 100644
+--- a/recipes/alpamayo2_sft/configs/deepspeed/zero3.json
++++ b/recipes/alpamayo2_sft/configs/deepspeed/zero3.json
+@@ -9,12 +9,13 @@
+     "stage": 3,
+     "overlap_comm": true,
+     "contiguous_gradients": true,
+-    "reduce_bucket_size": 200000000,
+-    "allgather_bucket_size": 200000000,
+-    "stage3_prefetch_bucket_size": 100000000,
++    "reduce_bucket_size": 50000000,
++    "allgather_bucket_size": 100000000,
++    "stage3_prefetch_bucket_size": 50000000,
+     "stage3_param_persistence_threshold": 10000,
+     "stage3_max_live_parameters": 1000000000,
+     "stage3_max_reuse_distance": 1000000000,
++    "sub_group_size": 100000000,
+     "stage3_gather_16bit_weights_on_model_save": true
+   },
+   "gradient_clipping": "auto",
+diff --git a/recipes/alpamayo2_sft/configs/sft_base.yaml b/recipes/alpamayo2_sft/configs/sft_base.yaml
+index 874a089..2970c61 100644
+--- a/recipes/alpamayo2_sft/configs/sft_base.yaml
++++ b/recipes/alpamayo2_sft/configs/sft_base.yaml
+@@ -85,7 +85,7 @@ trainer:
+   gradient_checkpointing_kwargs:
+     use_reentrant: false
+   deepspeed: configs/deepspeed/zero3.json
+-  dataloader_num_workers: 4
++  dataloader_num_workers: 8
+   dataloader_pin_memory: true
+   remove_unused_columns: false
+   logging_steps: 5

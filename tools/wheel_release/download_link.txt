@@ -1,0 +1,25 @@
+Atlas A2训练系列产品：
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp310-cp310-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp310-cp310-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp311-cp311-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp311-cp311-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp38-cp38-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp38-cp38-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp39-cp39-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.1.0/20261020.5/mx_driving-1.0.20261020-cp39-cp39-linux_x86_64.whl
+
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp310-cp310-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp310-cp310-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp311-cp311-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp311-cp311-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp39-cp39-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/Daily/branch_v26.2.0/torch2.7.1/20261020.3/mx_driving-1.0.20261020-cp39-cp39-linux_x86_64.whl
+
+
+Ascend 950PR&950DT系列产品：
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp310-cp310-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp310-cp310-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp311-cp311-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp311-cp311-linux_x86_64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp39-cp39-linux_aarch64.whl
+https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/DrivingSDK/A5/Daily/branch_v26.2.0/torch2.7.1/20261020.6/mx_driving-1.0.20261020-cp39-cp39-linux_x86_64.whl

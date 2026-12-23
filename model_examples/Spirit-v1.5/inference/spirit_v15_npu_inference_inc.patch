@@ -1,0 +1,83 @@
+diff --git a/model/modeling_spirit_vla.py b/model/modeling_spirit_vla.py
+index bb20981..ea24c64 100644
+--- a/model/modeling_spirit_vla.py
++++ b/model/modeling_spirit_vla.py
+@@ -18,6 +18,8 @@ from typing import Any, Optional, Dict
+ 
+ import numpy as np
+ import torch
++import torch_npu  # noqa: F401  must precede any CUDA-touching import
++from torch_npu.contrib import transfer_to_npu  # noqa: F401  one-shot CUDA→NPU migration
+ import torch.nn.functional as F
+ from diffusers import ConfigMixin, ModelMixin
+ from diffusers.configuration_utils import register_to_config
+@@ -515,11 +517,27 @@ class SpiritVLAPolicy(nn.Module):
+             use_fast=False,
+         )
+         # Backbone + DiT head (flattened; state_dict prefix: model.*)
+-        self.qwen = Qwen3VLForConditionalGeneration.from_pretrained(
+-            config.backbone,
+-            attn_implementation=config.attention_implementation,
+-            dtype=torch.float32,
+-        )
++        # If backbone is a local dir (offline edge box), build the backbone
++        # structurally from its config: real weights are restored afterwards
++        # from the Spirit checkpoint via load_state_dict, so no HF weight
++        # download is needed.
++        if os.path.isdir(config.backbone):
++            from transformers import Qwen3VLConfig
++
++            qwen_config = Qwen3VLConfig.from_pretrained(
++                config.backbone, attn_implementation=config.attention_implementation
++            )
++            # The upstream config.json carries torch_dtype=bfloat16; without this
++            # override the backbone is constructed in bf16 and the fp32 checkpoint
++            # weights get silently rounded on load_state_dict. Force fp32.
++            qwen_config.torch_dtype = torch.float32
++            self.qwen = Qwen3VLForConditionalGeneration(qwen_config).float()
++        else:
++            self.qwen = Qwen3VLForConditionalGeneration.from_pretrained(
++                config.backbone,
++                attn_implementation=config.attention_implementation,
++                dtype=torch.float32,
++            )
+         self.image_processor = AutoProcessor.from_pretrained(self.config.backbone).image_processor
+ 
+         dit_config = BaseDiTConfig(
+@@ -638,7 +656,9 @@ class SpiritVLAPolicy(nn.Module):
+         vlm_last_embed = self.proj_vlm_output(vlm_last_embed)
+         dt = -1.0 / self.config.num_steps
+         dt = torch.tensor(dt, dtype=torch.float32, device=device)
+-        x_t = noise
++        # Do not alias the caller's noise tensor: the Euler update below is
++        # in-place (x_t += dt * v_t) and would otherwise silently overwrite it.
++        x_t = noise.clone()
+         time = torch.tensor(1.0, dtype=torch.float32, device=device)
+         while time >= -dt / 2:
+             expanded_time = time.expand(bsize)
+diff --git a/utils/logger.py b/utils/logger.py
+index 2fa7353..f4f336e 100644
+--- a/utils/logger.py
++++ b/utils/logger.py
+@@ -7,7 +7,10 @@
+ import json
+ from pathlib import Path
+ 
+-import wandb
++try:
++    import wandb
++except ImportError:
++    wandb = None
+ 
+ 
+ class Logger:
+@@ -16,6 +19,9 @@ class Logger:
+         self.run = None
+ 
+         if rank == 0:
++            if wandb is None:
++                print("wandb not installed; wandb logging disabled")
++                return
+             self.run = wandb.init(
+                 project=config.wandb_project,
+                 mode=config.wandb_mode,

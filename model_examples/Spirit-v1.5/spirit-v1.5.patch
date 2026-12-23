@@ -1,0 +1,427 @@
+diff --git a/.gitignore b/.gitignore
+index c18dd8d..86200fc 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1 +1,6 @@
+ __pycache__/
++.npu-migration/
++output/
++outputs/
++outputs_dev/
++profile_out/
+diff --git a/model/modeling_spirit_vla.py b/model/modeling_spirit_vla.py
+index 0c9dfd0..bb20981 100644
+--- a/model/modeling_spirit_vla.py
++++ b/model/modeling_spirit_vla.py
+@@ -694,7 +694,9 @@ class SpiritVLAPolicy(nn.Module):
+             sample_grid_thws = []
+             for img_batch in all_images:
+                 img_torch = img_batch[i]
+-                img_np = (img_torch.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++                # bf16/float16 输入需先转 float32：numpy 不支持 bf16（NPU bf16 训练下
++                # FSDP 会把 forward 输入统一 cast 到 param_dtype）。
++                img_np = (img_torch.float().permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+                 img_pil = Image.fromarray(img_np)
+                 processed_result = self.image_processor.preprocess(img_pil, return_tensors="pt")
+                 sample_pixel_values.append(processed_result["pixel_values"].to(device).contiguous())
+@@ -836,7 +838,13 @@ class SpiritVLAPolicy(nn.Module):
+     # Checkpoint loading
+     # ------------------------------------------------------------------------------------------------------------------
+     @classmethod
+-    def from_pretrained(cls, ckpt_path: str, strict: bool = True, train: bool = False):
++    def from_pretrained(
++        cls,
++        ckpt_path: str,
++        strict: bool = True,
++        train: bool = False,
++        backbone_path: Optional[str] = None,
++    ):
+         config_path = os.path.join(ckpt_path, "config.json")
+         if os.path.exists(config_path):
+             with open(config_path, "r") as f:
+@@ -850,29 +858,43 @@ class SpiritVLAPolicy(nn.Module):
+ 
+         filtered_cfg = _filter(SpiritVLAConfig, cfg_dict)
+         config = SpiritVLAConfig(**filtered_cfg)
++        # Offline / NPU: config.json nests an absolute or HF-hub backbone path; allow
++        # overriding it with a local directory (transfer_to_npu cannot reach this string).
++        if backbone_path is not None:
++            config.backbone = backbone_path
++
++        npu = getattr(torch, "npu", None)
++        npu_available = npu is not None and npu.is_available()
++
++        # Select the attention backend before constructing the model.
++        if train:
++            if npu_available:
++                if config.attention_implementation == "eager":
++                    print("NPU detected, enabling flash_attention_2")
++                    config.attention_implementation = "flash_attention_2"
++            elif config.attention_implementation == "eager" or "flash_attention" in config.attention_implementation:
++                try:
++                    from flash_attn import flash_attn_func
++                except ImportError as error:
++                    if "flash_attention" in config.attention_implementation:
++                        raise RuntimeError("FlashAttention is unavailable; check attention_implementation in config.json") from error
++                else:
++                    if config.attention_implementation == "eager":
++                        config.attention_implementation = "flash_attention_2"
++
+         model = cls(config)
+         weight_path = os.path.join(ckpt_path, "model.safetensors")
+         if not os.path.exists(weight_path):
+             raise FileNotFoundError(f"model.safetensors not found in {ckpt_path}")
+         # If user requests CUDA and it's available, load weights directly on GPU to avoid an extra copy.
+         load_device = "cpu"
+-        if not train:
+-            try:
+-                if isinstance(config.device, str) and config.device.startswith("cuda") and torch.cuda.is_available():
+-                    load_device = config.device
+-            except Exception:
+-                load_device = "cpu"
+-        # Auto-enable FA2 if available for better memory efficiency and training speed
+-        if train:
+-            try:
+-                from flash_attn import flash_attn_func
+-                if config.attention_implementation == "eager":
+-                    print("FA2 is available, enabling FA2 automatically")
+-                config.attention_implementation = "flash_attention_2"
+-            except ImportError:
+-                if "flash_attention" in config.attention_implementation:
+-                    raise RuntimeError("[ERROR]: Current environment does not support Flash_Attention; please check the config.json configuration!")
+-        
++        if not train and isinstance(config.device, str):
++            device_type, separator, device_index = config.device.partition(":")
++            if device_type in ("cuda", "npu") and npu_available:
++                load_device = f"npu{separator}{device_index}"
++            elif device_type == "cuda" and torch.cuda.is_available():
++                load_device = config.device
++
+         state_dict = safe_load_file(weight_path, device=load_device)
+         model.load_state_dict(state_dict, strict=strict)
+         return model
+diff --git a/train.py b/train.py
+index 399115c..23d7191 100644
+--- a/train.py
++++ b/train.py
+@@ -4,14 +4,27 @@
+ # Released by Spirit AI Team.
+ # ==============================================================================
+ 
++import torch
++import torch_npu  # noqa: F401  must precede any CUDA-touching import
++from torch_npu.contrib import transfer_to_npu  # noqa: F401  one-shot CUDA→NPU migration
++
++from mx_driving.patcher import Patcher
++from mx_driving.patcher.transformers_patch import (
++    Qwen3VLTextRMSNorm,
++    Qwen3VLRoPE,
++    Qwen3VL_get_placeholder_mask,
++)
++# Apply the DrivingSDK patches for Qwen3-VL normalization, rotary embeddings and placeholder masks.
++Patcher().add(Qwen3VLTextRMSNorm, Qwen3VLRoPE, Qwen3VL_get_placeholder_mask).apply()
++
+ import argparse
+ import json
+ import math
+ import os
++import time
+ import types
+ from dataclasses import dataclass, fields
+ 
+-import torch
+ from torch.optim import AdamW
+ from torch.optim.lr_scheduler import LambdaLR
+ from torch.utils.data import DataLoader, DistributedSampler
+@@ -26,6 +39,7 @@ from utils import (
+     save_model,
+     Logger,
+ )
++from utils.seed_all import seed_all
+ 
+ 
+ @dataclass
+@@ -73,6 +87,7 @@ def parse_args():
+     # Required param
+     parser.add_argument("--pretrained_path", type=str, required=True, help="pretrained model path")
+     parser.add_argument("--data_root", type=str, required=True, help="dataset path")
++    parser.add_argument("--backbone_path", type=str, default=None, help="local path to Qwen3-VL backbone (overrides config.json backbone)")
+     # Optional param
+     parser.add_argument("--batch_size", type=int, default=32)
+     parser.add_argument("--max_train_steps", type=int, default=40000)
+@@ -87,6 +102,7 @@ def parse_args():
+     parser.add_argument("--prefetch_factor", type=int, default=8)
+     parser.add_argument("--norm_num_samples", type=int, default=20000)
+     parser.add_argument("--norm_batch_size", type=int, default=32)
++    parser.add_argument("--seed", type=int, default=42)
+     return parser.parse_args()
+ 
+ 
+@@ -94,8 +110,10 @@ def main():
+     args = parse_args()
+     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+ 
++    seed_all(args.seed, is_npu=True)
++
+     local_rank, global_rank, world_size, mesh = setup_distributed()
+-    device = torch.device("cuda", local_rank)
++    device = torch.device("npu", local_rank)
+ 
+     logger_config = LoggerConfig(
+         wandb_project=args.wandb_project,
+@@ -141,7 +159,12 @@ def main():
+     )
+ 
+     logger.print("Creating model...")
+-    model = SpiritVLAPolicy.from_pretrained(ckpt_path= args.pretrained_path, strict=False, train=True).to(device)
++    model = SpiritVLAPolicy.from_pretrained(
++        ckpt_path=args.pretrained_path,
++        strict=False,
++        train=True,
++        backbone_path=args.backbone_path,
++    ).to(device)
+     set_norm_stats(model, norm_stats, device)
+ 
+     model.qwen.gradient_checkpointing_enable(
+@@ -158,19 +181,47 @@ def main():
+     decay_steps = getattr(raw_config, "scheduler_decay_steps", 50000)
+     decay_lr = getattr(raw_config, "scheduler_decay_lr", 2.5e-6)
+ 
+-    optimizer = AdamW(model.parameters(), lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
++    optimizer = AdamW(model.parameters(), lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=True)
+     scheduler = build_cosine_scheduler(optimizer, warmup_steps, decay_steps, lr, decay_lr)
+ 
+     amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+     use_scaler = (amp_dtype == torch.float16)
+-    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
++    scaler = torch.amp.GradScaler("npu") if use_scaler else None
+ 
+     logger.print("Starting training...")
+     model.train()
+ 
++    # Ascend profiling (env-controlled, not a CLI arg): PROFILE_STEPS>0 enables.
++    profile_steps = int(os.getenv("PROFILE_STEPS", "0"))
++    profile_dir = os.getenv("PROFILE_DIR", "./profile_out")
++    profile_skip_first = int(os.getenv("PROFILE_SKIP_FIRST", "10"))
++    prof = None
++    if profile_steps > 0:
++        from torch_npu.profiler import (
++            ProfilerActivity,
++            _ExperimentalConfig,
++            ProfilerLevel,
++            profile as npu_profile,
++            schedule as npu_schedule,
++            tensorboard_trace_handler,
++        )
++        prof = npu_profile(
++            activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
++            schedule=npu_schedule(
++                skip_first=profile_skip_first, wait=1, warmup=1,
++                active=profile_steps, repeat=1,
++            ),
++            on_trace_ready=tensorboard_trace_handler(
++                os.path.join(profile_dir, f"rank{global_rank}")
++            ),
++            experimental_config=_ExperimentalConfig(profiler_level=ProfilerLevel.Level1),
++        )
++        prof.start()
++
+     epoch_counter = 0
+     data_iter = iter(dataloader)
+     for step in range(args.max_train_steps):
++        step_start = time.perf_counter()
+         try:
+             batch = next(data_iter)
+         except StopIteration:
+@@ -202,19 +253,31 @@ def main():
+         scheduler.step()
+         optimizer.zero_grad()
+ 
++        if prof is not None:
++            prof.step()
++
++        step_loss = loss.item()
++        step_time = time.perf_counter() - step_start
++
+         if step % args.log_interval == 0:
+             log_dict["lr"] = scheduler.get_last_lr()[0]
+             logger.log(log_dict, step)
+             logger.print(
+-                f"Step {step}/{args.max_train_steps} | "
+-                f"Loss: {loss.item():.4f} | LR: {log_dict['lr']:.2e}"
++                f"Step {step + 1}/{args.max_train_steps} | "
++                f"Loss: {step_loss:.4f} | LR: {log_dict['lr']:.2e}"
+             )
++        logger.print(
++            f"Step {step + 1}/{args.max_train_steps}, Loss {step_loss:.4f}, StepTime {step_time:.3f}s"
++        )
+ 
+         if (step + 1) % args.save_steps == 0:
+             save_model(model, step + 1, args.output_dir, global_rank)
+ 
+     save_model(model, args.max_train_steps, args.output_dir, global_rank)
+ 
++    if prof is not None:
++        prof.stop()
++
+     logger.finish()
+     cleanup()
+     logger.print("Training complete!")
+diff --git a/utils/distributed.py b/utils/distributed.py
+index cd80be6..8b5e019 100644
+--- a/utils/distributed.py
++++ b/utils/distributed.py
+@@ -15,9 +15,10 @@ from torch.distributed.fsdp import BackwardPrefetch, ShardingStrategy
+ from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+ 
+ try:
+-    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRMSNorm
++    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextDecoderLayer, Qwen3VLVisionBlock
+ except Exception:
+-    Qwen3VLTextRMSNorm = None
++    Qwen3VLTextDecoderLayer = None
++    Qwen3VLVisionBlock = None
+ 
+ def setup_distributed():
+     if "RANK" in os.environ:
+@@ -46,35 +47,22 @@ def apply_fsdp(model, mesh):
+     if mesh is None:
+         return model
+ 
++    # [可选优化] FSDP wrap 粒度: 由逐 Linear/Embedding 粒度改为逐 block 粒度
++    # (Qwen3-VL 文本层 / 视觉块 / DiT block)。逐算子粒度会使通信次数激增、
++    # 未掩盖通信占比高; 逐 block 粒度摊薄每次通信的固定开销。
++    from model.modeling_spirit_vla import BasicTransformerBlock  # noqa: F401   (lazy, 避免循环 import)
++
+     ignored_modules = []
+ 
+     embed_tokens = None
+     lm_head = None
+-    visual = None
+     for name, module in model.named_modules():
+         if name.endswith("embed_tokens"):
+             embed_tokens = module
+         elif name.endswith("lm_head"):
+             lm_head = module
+-        elif name.endswith("qwen.model.visual"):
+-            visual = module
+     if embed_tokens is not None and lm_head is not None:
+         ignored_modules.extend([embed_tokens, lm_head])
+-    if visual is not None:
+-        ignored_modules.append(visual)
+-
+-    modules_to_ignore = (
+-        torch.nn.LayerNorm,
+-        torch.nn.Dropout,
+-        torch.nn.Identity,
+-        torch.nn.GELU,
+-        torch.nn.SiLU,
+-    )
+-    for module in model.modules():
+-        if isinstance(module, modules_to_ignore):
+-            ignored_modules.append(module)
+-        elif Qwen3VLTextRMSNorm is not None and isinstance(module, Qwen3VLTextRMSNorm):
+-            ignored_modules.append(module)
+ 
+     unique_ignored_modules = []
+     seen = set()
+@@ -83,17 +71,20 @@ def apply_fsdp(model, mesh):
+             unique_ignored_modules.append(module)
+             seen.add(id(module))
+ 
+-    wrap_classes = [torch.nn.Linear, torch.nn.Embedding, torch.nn.LayerNorm]
+-    if Qwen3VLTextRMSNorm is not None:
+-        wrap_classes.append(Qwen3VLTextRMSNorm)
++    wrap_classes = []
++    if Qwen3VLTextDecoderLayer is not None:
++        wrap_classes.append(Qwen3VLTextDecoderLayer)
++    if Qwen3VLVisionBlock is not None:
++        wrap_classes.append(Qwen3VLVisionBlock)
++    wrap_classes.append(BasicTransformerBlock)
+     auto_wrap_policy = functools.partial(
+         transformer_auto_wrap_policy,
+         transformer_layer_cls=wrap_classes,
+     )
+ 
+     mp_policy = MixedPrecision(
+-        param_dtype=torch.float32,
+-        reduce_dtype=torch.float32,
++        param_dtype=torch.bfloat16,
++        reduce_dtype=torch.bfloat16,
+         buffer_dtype=torch.float32,
+         cast_forward_inputs=True,
+         cast_root_forward_inputs=True,
+diff --git a/utils/normalization.py b/utils/normalization.py
+index 54b16cf..665760d 100644
+--- a/utils/normalization.py
++++ b/utils/normalization.py
+@@ -180,7 +180,7 @@ def compute_norm_stats(
+         dist.broadcast_object_list(
+             object_list,
+             src=0,
+-            device=torch.device("cuda", torch.cuda.current_device()),
++            device=torch.device("npu"),
+         )
+         stats = object_list[0]
+         
+diff --git a/utils/seed_all.py b/utils/seed_all.py
+new file mode 100755
+index 0000000..ff36cd3
+--- /dev/null
++++ b/utils/seed_all.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python3
++"""固定全局随机种子（NPU/GPU），迁移/优化 A/B 前必须调用。
++
++若训练入口未固定全局种子，模型随机初始化部分（未从 checkpoint 加载的模块）每进程初值
++不同 → 同配置两跑 loss 不一致、A/B 精度对齐被初值噪声污染（实测可把 40 步 max|dloss|
++从真实 0.245 抬到 1.470）。必须在任何随机初始化之前调用（train() 开头）。
++
++注意：PYTHONHASHSEED 仅解释器启动前生效（启动脚本内 export），进程内设置无效。
++多进程传相同 seed；需 rank 差异化时用 seed+rank 且 A/B 两臂保持同一规则。
++"""
++import random
++
++import numpy as np
++import torch
++
++__all__ = ["seed_all"]
++
++
++def seed_all(seed: int = 1234, is_npu: bool = True) -> None:
++    """固定全局随机种子。
++
++    Args:
++        seed:   随机种子。
++        is_npu: True=昇腾（torch.npu.manual_seed_all），False=CUDA。
++                自动探测优先：torch.npu 可用时忽略 is_npu 传值按 NPU 处理。
++    """
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
++
++    if hasattr(torch, "npu") and torch.npu.is_available():
++        # import torch_npu 后 torch.npu 即 torch_npu.npu；manual_seed_all 覆盖所有设备
++        # （含当前 device，故不再单独调 manual_seed）
++        torch.npu.manual_seed_all(seed)
++        return
++
++    if is_npu:
++        raise RuntimeError("is_npu=True 但未检测到 torch.npu (需要 import torch_npu / 先 source CANN set_env.sh)")
++
++    if not torch.cuda.is_available():
++        # CPU 兜底（cudnn 属性在 cpu-only 构建不存在，勿直接访问）
++        return
++    torch.cuda.manual_seed_all(seed)   # 已含当前 device，无需再调 manual_seed
++    try:
++        torch.backends.cudnn.deterministic = True
++        torch.backends.cudnn.benchmark = False
++    except Exception:  # noqa: BLE001  cpu-only torch 无 cudnn
++        pass
++
++
++if __name__ == "__main__":
++    # 用法示例
++    seed_all(1024, is_npu=True)  # NPU
++    # seed_all(1024, is_npu=False)  # CUDA
++    print("seed fixed:", torch.initial_seed())

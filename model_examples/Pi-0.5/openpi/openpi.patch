@@ -1,0 +1,199 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 5377e3d..bf9783e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -15,7 +15,7 @@ dependencies = [
+     "fsspec[gcs]>=2024.6.0",
+     "gym-aloha>=0.1.1",
+     "imageio>=2.36.1",
+-    "jax[cuda12]==0.5.3",
++    "jax==0.5.3",
+     "jaxtyping==0.2.36",
+     "lerobot",
+     "ml_collections==1.0.0",
+diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+index c7ddd2b..b9414d4 100644
+--- a/scripts/train_pytorch.py
++++ b/scripts/train_pytorch.py
+@@ -31,6 +31,9 @@ import platform
+ import shutil
+ import time
+ 
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
++
+ import jax
+ import numpy as np
+ import safetensors.torch
+@@ -409,9 +412,13 @@ def train_loop(config: _config.TrainConfig):
+     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+ 
+     if hasattr(model, "gradient_checkpointing_enable"):
+-        enable_gradient_checkpointing = True
+-        model.gradient_checkpointing_enable()
+-        logging.info("Enabled gradient checkpointing for memory optimization")
++        if os.environ.get("DISABLE_GRAD_CHECKPOINT") == "1":
++            enable_gradient_checkpointing = False
++            logging.info("Gradient checkpointing DISABLED by env DISABLE_GRAD_CHECKPOINT=1 (speed optimization)")
++        else:
++            model.gradient_checkpointing_enable()
++            enable_gradient_checkpointing = True
++            logging.info("Enabled gradient checkpointing for memory optimization")
+     else:
+         enable_gradient_checkpointing = False
+         logging.info("Gradient checkpointing is not supported for this model")
+diff --git a/src/openpi/models/tokenizer.py b/src/openpi/models/tokenizer.py
+index 8a4966d..ed70ac4 100644
+--- a/src/openpi/models/tokenizer.py
++++ b/src/openpi/models/tokenizer.py
+@@ -9,13 +9,18 @@ from transformers import AutoProcessor
+ 
+ import openpi.models.utils.fsq_tokenizer as fsq_tokenizer
+ import openpi.shared.download as download
++import pathlib
+ 
+ 
+ class PaligemmaTokenizer:
+     def __init__(self, max_len: int = 48):
+         self._max_len = max_len
+ 
+-        path = download.maybe_download("gs://big_vision/paligemma_tokenizer.model", gs={"token": "anon"})
++        path = os.getenv("PALIGEMMA_TOKENIZER_PATH")
++        if path is None:
++            path = download.maybe_download("gs://big_vision/paligemma_tokenizer.model", gs={"token": "anon"})
++        else:
++            path = pathlib.Path(path)
+         with path.open("rb") as f:
+             self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
+ 
+diff --git a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
+index e68ddb7..07652ef 100644
+--- a/src/openpi/models_pytorch/pi0_pytorch.py
++++ b/src/openpi/models_pytorch/pi0_pytorch.py
+@@ -1,5 +1,6 @@
+ import logging
+ import math
++import os
+ 
+ import torch
+ from torch import Tensor
+@@ -189,13 +190,24 @@ class PI0Pytorch(nn.Module):
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """Embed images with SigLIP and language tokens with embedding layer to prepare
+         for PaliGemma transformer processing.
++
++        DROP_MASKED_IMG=1 / TRIM_LANG=1 (both default) drop fully-masked slots. Exact, not approximate:
++        prefix att_masks are all 0 so position_ids (= cumsum(pad_masks) - 1) is unchanged,
++        and pad=False tokens are excluded from every attention row and column by
++        att_2d_masks = pad_i & pad_j, so they never reach an unmasked token at any layer.
++        LIBERO: 3x256 image tokens + 200 padded lang tokens -> 574 tokens after dropping the
++        masked right-wrist view and the ~140 padding tokens (real prompts are 51..62 long).
+         """
++        drop_masked_img = os.environ.get("DROP_MASKED_IMG", "1") == "1"
++        trim_lang = os.environ.get("TRIM_LANG", "1") == "1"
+         embs = []
+         pad_masks = []
+         att_masks = []
+ 
+         # Process images
+         for img, img_mask in zip(images, img_masks, strict=True):
++            if drop_masked_img and not bool(img_mask.any()):
++                continue
+ 
+             def image_embed_func(img):
+                 return self.paligemma_with_expert.embed_image(img)
+@@ -211,6 +223,14 @@ class PI0Pytorch(nn.Module):
+             att_masks += [0] * num_img_embs
+ 
+         # Process language tokens
++        if trim_lang:
++            # tokenizer contract: contiguous True prefix then False padding
++            keep = int(lang_masks.sum(dim=1).max())
++            if 0 < keep < lang_masks.shape[1]:
++                if bool(lang_masks[:, :keep].all()) and not bool(lang_masks[:, keep:].any()):
++                    lang_tokens = lang_tokens[:, :keep]
++                    lang_masks = lang_masks[:, :keep]
++
+         def lang_embed_func(lang_tokens):
+             lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
+             lang_emb_dim = lang_emb.shape[-1]
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 4ca47e1..b8ce9f1 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -5,6 +5,7 @@ from collections.abc import Sequence
+ import dataclasses
+ import difflib
+ import logging
++import os
+ import pathlib
+ from typing import Any, Literal, Protocol, TypeAlias
+ 
+@@ -302,10 +303,10 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
+             inputs=[
+                 _transforms.RepackTransform(
+                     {
+-                        "observation/image": "image",
+-                        "observation/wrist_image": "wrist_image",
+-                        "observation/state": "state",
+-                        "actions": "actions",
++                        "observation/image": "observation.images.image",
++                        "observation/wrist_image": "observation.images.wrist_image",
++                        "observation/state": "observation.state",
++                        "actions": "action",
+                         "prompt": "prompt",
+                     }
+                 )
+@@ -352,6 +353,7 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
+             repack_transforms=repack_transform,
+             data_transforms=data_transforms,
+             model_transforms=model_transforms,
++            action_sequence_keys=("action",),
+         )
+ 
+ 
+@@ -744,7 +746,7 @@ _CONFIGS = [
+         name="pi05_libero",
+         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+         data=LeRobotLiberoDataConfig(
+-            repo_id="physical-intelligence/libero",
++            repo_id=os.getenv("LIBERO_DATASET_REPO_ID", "physical-intelligence/libero"),
+             base_config=DataConfig(prompt_from_task=True),
+             extra_delta_transform=False,
+         ),
+@@ -758,7 +760,7 @@ _CONFIGS = [
+         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+         ema_decay=0.999,
+         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
++        pytorch_weight_path=os.getenv("PYTORCH_WEIGHT_PATH", "/path/to/your/pytorch_weight_path"),
+         num_train_steps=30_000,
+     ),
+     #
+diff --git a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
+index e2ee7dd..6fb9134 100644
+--- a/src/openpi/training/data_loader.py
++++ b/src/openpi/training/data_loader.py
+@@ -7,7 +7,7 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
+ 
+ import jax
+ import jax.numpy as jnp
+-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
++import lerobot.datasets.lerobot_dataset as lerobot_dataset
+ import numpy as np
+ import torch
+ 
+@@ -146,7 +146,12 @@ def create_torch_dataset(
+     )
+ 
+     if data_config.prompt_from_task:
+-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
++        tasks = dataset_meta.tasks
++        # lerobot >= 0.4 (v3.0 format) 返回 pandas.DataFrame(task_index 列, 文本索引),
++        # openpi 期望 dict[int, str]
++        if hasattr(tasks, "columns") and "task_index" in tasks.columns:
++            tasks = {int(v): str(k) for k, v in tasks["task_index"].items()}
++        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(tasks)])
+ 
+     return dataset
+ 

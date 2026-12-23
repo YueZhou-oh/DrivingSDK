@@ -1,0 +1,42 @@
+/*
+ * Copyright 2026 Huawei Technologies Co., Ltd.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef SPARSE_CONV3D_GRAD_TILING_H
+#define SPARSE_CONV3D_GRAD_TILING_H
+#include "register/tilingdata_base.h"
+#include "tiling/tiling_api.h"
+
+namespace optiling {
+BEGIN_TILING_DATA_DEF(SparseConv3dGradTilingData)
+TILING_DATA_FIELD_DEF(uint32_t, usedVectorNum);
+TILING_DATA_FIELD_DEF(uint32_t, kernelSize);
+TILING_DATA_FIELD_DEF(uint32_t, totalTaskNum);
+TILING_DATA_FIELD_DEF(int32_t, totalPointsCount);
+TILING_DATA_FIELD_DEF(int32_t, startOffset);
+TILING_DATA_FIELD_DEF(uint32_t, inChannels);
+TILING_DATA_FIELD_DEF(uint32_t, outChannels);
+TILING_DATA_FIELD_DEF(uint32_t, ubMaxTaskNum);
+TILING_DATA_FIELD_DEF(uint32_t, loopPointCount);
+TILING_DATA_FIELD_DEF(uint64_t, featureWspOffset);
+TILING_DATA_FIELD_DEF(uint32_t, sparseWspOffset);
+
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, featureMatmulTilingData);
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, weightMatmulTilingData);
+END_TILING_DATA_DEF;
+
+REGISTER_TILING_DATA_CLASS(SparseConv3dGrad, SparseConv3dGradTilingData)
+} // namespace optiling
+#endif

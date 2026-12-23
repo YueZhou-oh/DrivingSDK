@@ -1,0 +1,6 @@
+torchvision>=0.16.0,<0.28
+hypothesis
+expecttest
+pyyaml
+prettytable
+pydantic

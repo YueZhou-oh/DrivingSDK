@@ -1,0 +1,32 @@
+setuptools==65.7.0; python_version < "3.12"
+setuptools>=75.0.0,<81.0.0; python_version >= "3.12"
+torchvision==0.22.1
+addict==2.4.0
+nuscenes-devkit==1.1.11; python_version < "3.12"
+nuscenes-devkit==1.2.0; python_version >= "3.12"
+numba==0.58.1; python_version < "3.12"
+numba==0.61.2; python_version >= "3.12"
+numpy==1.23.1; python_version < "3.12"
+numpy==1.26.4; python_version >= "3.12"
+lyft_dataset_sdk
+opencv-python-headless==4.11.0.86
+scikit-image
+trimesh==2.35.39
+tensorboard
+networkx
+attrs
+decorator
+sympy
+cffi
+pyyaml
+pathlib2
+psutil
+protobuf==4.25.0
+scipy
+requests
+absl-py
+yapf==0.40.1
+mmdet==2.28.2
+mmsegmentation==0.30.0
+ninja
+mindstudio-probe

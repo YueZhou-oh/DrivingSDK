@@ -1,0 +1,47 @@
+diff --git a/robochallenge/run_robochallenge.py b/robochallenge/run_robochallenge.py
+index 252f241..5018d49 100644
+--- a/robochallenge/run_robochallenge.py
++++ b/robochallenge/run_robochallenge.py
+@@ -21,6 +21,8 @@ def control_robot():
+     parser.add_argument("--single_task", type=str, required=True)
+     parser.add_argument("--robochallenge_job_id", type=str, required=True)
+     parser.add_argument("--ckpt_path", type=str, required=True)
++    parser.add_argument("--backbone_path", "--backbone", dest="backbone_path", default=None,
++                        help="local Qwen3-VL dir for offline deployment (overrides ckpt config.json)")
+     parser.add_argument("--user_token", type=str, required=True)
+     parser.add_argument("--used_chunk_size", type=int, default=60)
+     cfg = parser.parse_args()
+diff --git a/robochallenge/runner/executor.py b/robochallenge/runner/executor.py
+index d289e6d..96b1010 100644
+--- a/robochallenge/runner/executor.py
++++ b/robochallenge/runner/executor.py
+@@ -5,6 +5,9 @@ import pickle
+ from contextlib import nullcontext
+ from pathlib import Path
+ 
++import torch_npu  # noqa: F401  must precede any CUDA-touching import
++from torch_npu.contrib import transfer_to_npu  # noqa: F401  one-shot CUDA→NPU migration
++
+ import numpy as np
+ import torch
+ from scipy.spatial.transform import Rotation
+@@ -216,7 +219,9 @@ class RoboChallengeExecutor:
+             logger.info("Task %s uses smaller chunk size: %s", task_name, used_chunk_size)
+         binarization_threshold = TASTS_APPLY_GRIPPER_BINARIZATION.get(task_name)
+         ckpt_path = cfg.ckpt_path
+-        self.policy = SpiritVLAPolicy.from_pretrained(ckpt_path)
++        self.policy = SpiritVLAPolicy.from_pretrained(
++            ckpt_path, backbone_path=getattr(cfg, "backbone_path", None)
++        )
+         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+         self.policy.to(self.device)
+         self.policy.eval()
+@@ -280,7 +285,7 @@ class RoboChallengeExecutor:
+         with (
+             torch.inference_mode(),
+             torch.autocast(device_type=self.device.type, dtype=torch.bfloat16)
+-            if self.device.type == "cuda"
++            if self.device.type in ("cuda", "npu")
+             else nullcontext(),
+         ):
+             action_tensor = self.policy.select_action(item).cpu()

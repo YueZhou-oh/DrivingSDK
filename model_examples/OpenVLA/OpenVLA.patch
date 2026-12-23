@@ -1,0 +1,272 @@
+diff --git a/prismatic/models/load.py b/prismatic/models/load.py
+index dba78ab..ddf4d4f 100644
+--- a/prismatic/models/load.py
++++ b/prismatic/models/load.py
+@@ -26,7 +26,7 @@ overwatch = initialize_overwatch(__name__)
+
+ # === HF Hub Repository ===
+ HF_HUB_REPO = "TRI-ML/prismatic-vlms"
+-VLA_HF_HUB_REPO = "openvla/openvla-dev"
++VLA_HF_HUB_REPO = ""
+
+
+ # === Available Models ===
+@@ -125,7 +125,7 @@ def load_vla(
+     cache_dir: Optional[Union[str, Path]] = None,
+     load_for_training: bool = False,
+     step_to_load: Optional[int] = None,
+-    model_type: str = "pretrained",
++    model_type: str = "",
+ ) -> OpenVLA:
+     """Loads a pretrained OpenVLA from either local disk or the HuggingFace Hub."""
+
+diff --git a/prismatic/util/torch_utils.py b/prismatic/util/torch_utils.py
+index 8fc08f6..5ac1cb6 100644
+--- a/prismatic/util/torch_utils.py
++++ b/prismatic/util/torch_utils.py
+@@ -79,16 +79,18 @@ def worker_init_function(worker_id: int) -> None:
+
+ def check_bloat16_supported() -> bool:
+     try:
+-        import packaging.version
+-        import torch.cuda.nccl as nccl
++        # import packaging.version
++        # import torch.cuda.nccl as nccl
+         import torch.distributed as dist
+
+         return (
+-            (torch.version.cuda is not None)
+-            and torch.cuda.is_bf16_supported()
+-            and (packaging.version.parse(torch.version.cuda).release >= (11, 0))
+-            and dist.is_nccl_available()
+-            and (nccl.version() >= (2, 10))
++            # (torch.version.cuda is not None)
++            # and torch.cuda.is_bf16_supported()
++            # and (packaging.version.parse(torch.version.cuda).release >= (11, 0))
++            # and dist.is_nccl_available()
++            # and (nccl.version() >= (2, 10))
++            torch.npu.is_bf16_supported()
++            and dist.is_hccl_available()
+         )
+
+     except Exception:
+diff --git a/prismatic/vla/datasets/datasets.py b/prismatic/vla/datasets/datasets.py
+index 539b414..afdde8a 100644
+--- a/prismatic/vla/datasets/datasets.py
++++ b/prismatic/vla/datasets/datasets.py
+@@ -7,7 +7,7 @@ format to OpenVLA, IterableDataset shim.
+
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import Any, Dict, Tuple, Type
++from typing import Any, Dict, Optional, Tuple, Type
+
+ import numpy as np
+ import torch
+@@ -77,6 +77,7 @@ class RLDSDataset(IterableDataset):
+         shuffle_buffer_size: int = 256_000,
+         train: bool = True,
+         image_aug: bool = False,
++        seed: Optional[int] = None,
+     ) -> None:
+         """Lightweight wrapper around RLDS TFDS Pipeline for use with PyTorch/OpenVLA Data Loaders."""
+         self.data_root_dir, self.data_mix, self.batch_transform = data_root_dir, data_mix, batch_transform
+@@ -112,6 +113,7 @@ class RLDSDataset(IterableDataset):
+             dataset_kwargs_list=per_dataset_kwargs,
+             shuffle_buffer_size=shuffle_buffer_size,
+             sample_weights=weights,
++            seed=seed,
+             balance_weights=True,
+             traj_transform_threads=len(mixture_spec),
+             traj_read_threads=len(mixture_spec),
+@@ -164,6 +166,7 @@ class EpisodicRLDSDataset(RLDSDataset):
+         return make_single_dataset(
+             per_dataset_kwargs[0],
+             train=rlds_config["train"],
++            seed=rlds_config["seed"],
+             traj_transform_kwargs=rlds_config["traj_transform_kwargs"],
+             frame_transform_kwargs=rlds_config["frame_transform_kwargs"],
+         )
+diff --git a/prismatic/vla/datasets/rlds/dataset.py b/prismatic/vla/datasets/rlds/dataset.py
+index e9bcd93..faa4d29 100644
+--- a/prismatic/vla/datasets/rlds/dataset.py
++++ b/prismatic/vla/datasets/rlds/dataset.py
+@@ -43,6 +43,7 @@ def make_dataset_from_rlds(
+     train: bool,
+     standardize_fn: Optional[Callable[[dict], dict]] = None,
+     shuffle: bool = True,
++    seed: Optional[int] = None,
+     image_obs_keys: Dict[str, Optional[str]] = {},
+     depth_obs_keys: Dict[str, Optional[str]] = {},
+     state_obs_keys: List[Optional[str]] = (),
+@@ -236,6 +237,15 @@ def make_dataset_from_rlds(
+     else:
+         split = "train" if train else "val"
+
++    if seed is not None:
++        as_dataset = builder.as_dataset
++
++        def seeded_as_dataset(*args, read_config, **kwargs):
++            read_config.shuffle_seed = seed
++            return as_dataset(*args, read_config=read_config, **kwargs)
++
++        builder.as_dataset = seeded_as_dataset
++
+     dataset = dl.DLataset.from_rlds(builder, split=split, shuffle=shuffle, num_parallel_reads=num_parallel_reads)
+
+     dataset = dataset.traj_map(restructure, num_parallel_calls)
+@@ -430,6 +440,7 @@ def make_single_dataset(
+     train: bool,
+     traj_transform_kwargs: dict = {},
+     frame_transform_kwargs: dict = {},
++    seed: Optional[int] = None,
+ ) -> dl.DLataset:
+     """Creates a single dataset from kwargs. Returns a dataset of trajectories.
+
+@@ -442,6 +453,7 @@ def make_single_dataset(
+     dataset, dataset_statistics = make_dataset_from_rlds(
+         **dataset_kwargs,
+         train=train,
++        seed=seed,
+     )
+     dataset = apply_trajectory_transforms(dataset, **traj_transform_kwargs, train=train)
+     dataset = apply_frame_transforms(dataset, **frame_transform_kwargs, train=train)
+@@ -460,6 +472,7 @@ def make_interleaved_dataset(
+     *,
+     train: bool,
+     shuffle_buffer_size: int,
++    seed: Optional[int] = None,
+     traj_transform_kwargs: Optional[Dict] = None,
+     frame_transform_kwargs: Optional[Dict] = None,
+     batch_size: Optional[int] = None,
+@@ -507,7 +520,7 @@ def make_interleaved_dataset(
+         data_kwargs = copy.deepcopy(dataset_kwargs)
+         if "dataset_frame_transform_kwargs" in data_kwargs:
+             data_kwargs.pop("dataset_frame_transform_kwargs")
+-        _, dataset_statistics = make_dataset_from_rlds(**data_kwargs, train=train)
++        _, dataset_statistics = make_dataset_from_rlds(**data_kwargs, train=train, seed=seed)
+         dataset_sizes.append(dataset_statistics["num_transitions"])
+         all_dataset_statistics[dataset_kwargs["name"]] = dataset_statistics
+
+@@ -550,6 +563,7 @@ def make_interleaved_dataset(
+             num_parallel_calls=threads,
+             num_parallel_reads=reads,
+             dataset_statistics=all_dataset_statistics[dataset_kwargs["name"]],
++            seed=seed,
+         )
+         dataset = apply_trajectory_transforms(
+             dataset.repeat(),
+@@ -561,7 +575,7 @@ def make_interleaved_dataset(
+         datasets.append(dataset)
+
+     # Interleave at the Frame Level
+-    dataset: dl.DLataset = dl.DLataset.sample_from_datasets(datasets, sample_weights)
++    dataset: dl.DLataset = dl.DLataset.sample_from_datasets(datasets, sample_weights, seed=seed)
+
+     # Validation =>> fix a single shuffle buffer of data and cache it in RAM; prevents gradual memory increase!
+     if not train:
+@@ -569,7 +583,7 @@ def make_interleaved_dataset(
+
+     # Shuffle the Dataset
+     #   =>> IMPORTANT :: Shuffle AFTER .cache(), or else memory will still leak!
+-    dataset = dataset.shuffle(shuffle_buffer_size)
++    dataset = dataset.shuffle(shuffle_buffer_size, seed=seed)
+
+     # Apply Frame Transforms
+     overwatch.info("Applying frame transforms on dataset...")
+diff --git a/prismatic/vla/materialize.py b/prismatic/vla/materialize.py
+index 1685286..082393b 100644
+--- a/prismatic/vla/materialize.py
++++ b/prismatic/vla/materialize.py
+@@ -6,7 +6,7 @@ exports individual functions for clear control flow.
+ """
+
+ from pathlib import Path
+-from typing import Tuple, Type
++from typing import Optional, Tuple, Type
+
+ from torch.utils.data import Dataset
+ from transformers import PreTrainedTokenizerBase
+@@ -31,6 +31,7 @@ def get_vla_dataset_and_collator(
+     train: bool = True,
+     episodic: bool = False,
+     image_aug: bool = False,
++    seed: Optional[int] = None,
+ ) -> Tuple[Dataset, ActionTokenizer, PaddedCollatorForActionPrediction]:
+     """Initialize RLDS Dataset (wraps TFDS), ActionTokenizer, and initialize transform/collation functions."""
+     action_tokenizer = ActionTokenizer(tokenizer)
+@@ -51,6 +52,7 @@ def get_vla_dataset_and_collator(
+         shuffle_buffer_size=shuffle_buffer_size,
+         train=train,
+         image_aug=image_aug,
++        seed=seed,
+     )
+
+     return dataset, action_tokenizer, collator
+diff --git a/pyproject.toml b/pyproject.toml
+index f72cae0..8cd0586 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -43,11 +43,11 @@ dependencies = [
+     "rich",
+     "sentencepiece==0.1.99",
+     "timm==0.9.10",
+-    "tokenizers==0.19.1",
+-    "torch==2.2.0",
+-    "torchvision==0.17.0",
+-    "torchaudio==2.2.0",
+-    "transformers==4.40.1",
++    "tokenizers==0.21.0",
++    "torch==2.7.1",
++    "torchvision==0.22.1",
++    "torchaudio==2.7.1",
++    "transformers==4.51.0",
+     "wandb",
+     "tensorflow==2.15.0",
+     "tensorflow_datasets==4.9.3",
+diff --git a/vla-scripts/train.py b/vla-scripts/train.py
+index 5c38038..19959df 100644
+--- a/vla-scripts/train.py
++++ b/vla-scripts/train.py
+@@ -24,6 +24,9 @@ from typing import Optional, Tuple, Union
+
+ import draccus
+ import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
++
+ import torch.distributed as dist
+ import yaml
+
+@@ -127,6 +130,14 @@ def train(cfg: TrainConfig) -> None:
+     overwatch.info('"Do or do not; there is no try."', ctx_level=1)
+     hf_token = cfg.hf_token.read_text().strip() if isinstance(cfg.hf_token, Path) else os.environ[cfg.hf_token]
+     worker_init_fn = set_global_seed(cfg.seed, get_worker_init_fn=True)
++    data_seed = None
++    if os.environ.get("OPENVLA_DETERMINISTIC_DATA") == "1":
++        import tensorflow as tf
++
++        # Give each rank its own repeatable data stream.
++        data_seed = cfg.seed + overwatch.rank()
++        tf.random.set_seed(data_seed)
++        tf.config.experimental.enable_op_determinism()
+     os.makedirs(run_dir := (cfg.run_root_dir / cfg.run_id), exist_ok=True)
+     os.makedirs(cfg.run_root_dir / cfg.run_id / "checkpoints", exist_ok=True)
+
+@@ -197,6 +208,7 @@ def train(cfg: TrainConfig) -> None:
+         default_image_resolution=vlm.vision_backbone.default_image_resolution,
+         shuffle_buffer_size=cfg.vla.shuffle_buffer_size,
+         image_aug=cfg.image_aug,
++        seed=data_seed,
+     )
+
+     # Save dataset statistics for de-normalization at inference time
+@@ -260,4 +272,7 @@ def train(cfg: TrainConfig) -> None:
+
+
+ if __name__ == "__main__":
+-    train()
++    from patch import generate_patcher_builder
++    openvla_patcher_builder = generate_patcher_builder()
++    with openvla_patcher_builder.build():
++        train()

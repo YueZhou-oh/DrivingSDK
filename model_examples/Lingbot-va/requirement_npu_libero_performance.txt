@@ -1,0 +1,13 @@
+numpy==1.26.4
+opencv-python==4.11.0.86
+robosuite==1.4.0
+mujoco==3.3.2
+bddl==1.0.1
+gym==0.25.2
+cloudpickle==2.1.0
+websockets==15.0.1
+termcolor
+future
+datasets==3.6.0
+jsonlines
+imageio[ffmpeg]

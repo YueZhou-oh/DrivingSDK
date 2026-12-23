@@ -1,0 +1,1565 @@
+diff --git a/cosmos_framework/callbacks/device_monitor.py b/cosmos_framework/callbacks/device_monitor.py
+index 65fd1d4..3a6f064 100644
+--- a/cosmos_framework/callbacks/device_monitor.py
++++ b/cosmos_framework/callbacks/device_monitor.py
+@@ -102,7 +102,11 @@ class DeviceMonitor(EveryN):
+             log.info(f"{self.name} callback: local_dir: {self.local_dir}")
+ 
+         local_rank = int(os.getenv("LOCAL_RANK", 0))
+-        self.handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
++        try:
++            self.handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
++        except pynvml.NVMLError:
++            self.handle = None
++            log.warning(f"{self.name} callback: pynvml not available, monitoring disabled")
+ 
+     def every_n_impl(
+         self,
+@@ -113,6 +117,8 @@ class DeviceMonitor(EveryN):
+         loss: torch.Tensor,
+         iteration: int,
+     ) -> None:
++        if self.handle is None:
++            return
+         cur_process = psutil.Process(os.getpid())
+         # cur_process.children(recursive=True) can crash if the dataloader is constantly creating and destroying processes (e.g. calling FFmpeg).
+         try:
+diff --git a/cosmos_framework/callbacks/iter_speed.py b/cosmos_framework/callbacks/iter_speed.py
+index 2ef103c..008d2de 100644
+--- a/cosmos_framework/callbacks/iter_speed.py
++++ b/cosmos_framework/callbacks/iter_speed.py
+@@ -1,6 +1,7 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
+ 
++import os
+ import time
+ 
+ import torch
+@@ -112,6 +113,8 @@ class IterSpeed(EveryN):
+         loss: torch.Tensor,
+         iteration: int = 0,
+     ) -> None:
++        if os.environ.get("COSMOS_LOG_CE_AVG_LOSS") in {"1", "true"}:
++            _log_ce_avg_loss(loss, iteration)
+         if self.hit_counter < self.hit_thres:
+             log.info(
+                 f"Iteration {iteration}: "
+@@ -216,7 +219,11 @@ class IterSpeed(EveryN):
+         or this is a window with no recorded steps.
+         """
+         n = len(values)
+-        device = "cuda" if torch.cuda.is_available() else "cpu"
++        try:
++            import torch_npu as _tnpu
++            device = "cuda" if torch.cuda.is_available() else ("npu" if _tnpu.is_available() else "cpu")
++        except Exception:
++            device = "cuda" if torch.cuda.is_available() else "cpu"
+         local = torch.tensor(values, dtype=torch.float64, device=device)
+ 
+         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+@@ -298,7 +305,11 @@ class IterSpeed(EveryN):
+         self._local_tokens_since_log = 0
+         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+             return tokens
+-        device = "cuda" if torch.cuda.is_available() else "cpu"
++        try:
++            import torch_npu as _tnpu
++            device = "cuda" if torch.cuda.is_available() else ("npu" if _tnpu.is_available() else "cpu")
++        except Exception:
++            device = "cuda" if torch.cuda.is_available() else "cpu"
+         total = torch.tensor([tokens], dtype=torch.int64, device=device)
+         torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM)
+         return int(total.item())
+@@ -421,3 +432,41 @@ class IterSpeed(EveryN):
+                     | token_stats,
+                     f"s3://rundir/{self.name}/iter_{iteration:09d}.yaml",
+                 )
++
++
++# ===== [ce-avg-loss] begin =====
++def _log_ce_avg_loss(loss, iteration):
++    """When enabled, print each rank's CE loss and its world mean every step.
++
++    ``loss`` from ``cross_entropy_loss`` is already
++    ``local_ce_sum / n_valid_tokens_global * (world_size * loss_scaling_factor)``,
++    i.e. each rank carries its own share pre-scaled by world size, so the plain
++    world mean of it is the global per-token CE loss. The regular iteration log
++    only shows rank 0's value; this line shows all ranks plus the 8-rank mean.
++    """
++    import torch
++    import torch.distributed as dist
++
++    if not torch.is_tensor(loss):
++        return
++    local = loss.detach().float().reshape(1).clone()
++    world = 1
++    rank = 0
++    total = local.clone()
++    if dist.is_available() and dist.is_initialized():
++        world = dist.get_world_size()
++        rank = dist.get_rank()
++        dist.all_reduce(total, op=dist.ReduceOp.SUM)
++    local_value = float(local.item())
++    mean_value = float(total.item()) / world
++    msg = (
++        f"[ce-avg-loss] iter={iteration} rank={rank}/{world} "
++        f"local_loss={local_value:.8f} mean_loss_all_ranks={mean_value:.8f}"
++    )
++    try:
++        log.info(msg, rank0_only=False)
++    except TypeError:
++        log.info(msg)
++
++
++# ===== [ce-avg-loss] end =====
+diff --git a/cosmos_framework/callbacks/tokens_per_sec.py b/cosmos_framework/callbacks/tokens_per_sec.py
+index 6cf5224..1f837c7 100644
+--- a/cosmos_framework/callbacks/tokens_per_sec.py
++++ b/cosmos_framework/callbacks/tokens_per_sec.py
+@@ -333,11 +333,13 @@ class VLMTokensPerSec(EveryN):
+     def _synchronize_window(self, elapsed: float) -> tuple[float, int, float, float, float, float, float, float]:
+         """Reduce one telemetry window once, outside the measured microbatch hot path."""
+         world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+-        reduce_device = (
+-            torch.device("cuda", torch.cuda.current_device())
+-            if dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl"
+-            else torch.device("cpu")
+-        )
++        _backend = dist.get_backend() if dist.is_available() and dist.is_initialized() else None
++        if _backend == "nccl":
++            reduce_device = torch.device("cuda", torch.cuda.current_device())
++        elif _backend == "hccl":
++            reduce_device = torch.device("npu", torch.npu.current_device())
++        else:
++            reduce_device = torch.device("cpu")
+         local_useful_tps = self._useful_tokens_in_window / elapsed if elapsed > 0 else 0.0
+         local_predicted_microbatch_ms = (
+             self._predicted_runtime_ms_in_window / self._predicted_steps_in_window
+diff --git a/cosmos_framework/checkpoint/dcp.py b/cosmos_framework/checkpoint/dcp.py
+index f1c39d1..c10f030 100644
+--- a/cosmos_framework/checkpoint/dcp.py
++++ b/cosmos_framework/checkpoint/dcp.py
+@@ -984,7 +984,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
+ 
+         if self.cpu_offload_state_dict is None:
+             log.info(f"Preparing the CPU memory for staging")
+-            self.cpu_offload_state_dict = _create_cpu_state_dict(state_dict, pin_memory=True, share_memory=True)
++            self.cpu_offload_state_dict = _create_cpu_state_dict(state_dict, pin_memory=False, share_memory=True)
+ 
+         log.info(f"Staging the state_dict in CPU memory")
+         with torch.cuda.stream(self.staging_stream):
+diff --git a/cosmos_framework/configs/base/experiment/sft/models/edge_model_config.py b/cosmos_framework/configs/base/experiment/sft/models/edge_model_config.py
+index 1b2d0c3..76594df 100644
+--- a/cosmos_framework/configs/base/experiment/sft/models/edge_model_config.py
++++ b/cosmos_framework/configs/base/experiment/sft/models/edge_model_config.py
+@@ -18,9 +18,11 @@ the Nano baseline except the Cosmos3-Edge deltas sourced verbatim from
+     ``build_processor_lazy(repository="nvidia/Cosmos3-Edge")`` tokenizer,
+     ``qk_norm_for_text=False``, ``include_visual=None``, ``layer_module=None``).
+   * ``resolution`` ``"720"`` -> ``"480"`` (Edge native inference res).
+-  * ``rectified_flow_training_config``: ``loss_scale`` ``1.0`` -> ``10.0``,
+-    ``image_loss_scale`` ``1.0`` -> ``None``, plus the Edge-only ``sound_loss_scale``
+-    delta (dataclass-supported keys only).
++  * ``rectified_flow_training_config``: ``loss_scale`` kept at ``1.0`` (same as Nano/Super);
++    the upstream ``Cosmos3-Edge.yaml`` ships ``10.0``, so the 10x video-loss weight is an
++    opt-in override (``++model.config.rectified_flow_training_config.loss_scale=10.0``),
++    not the tier default; ``image_loss_scale`` ``1.0`` -> ``None``, plus the Edge-only
++    ``sound_loss_scale`` delta (dataclass-supported keys only).
+ """
+ 
+ from cosmos_framework.configs.base.defaults.reasoner import create_vlm_config
+@@ -104,7 +106,7 @@ EDGE_MODEL_CONFIG = dict(
+         independent_action_schedule=False,
+         # Edge-only keys accepted by RectifiedFlowTrainingConfig (nano omits them):
+         independent_sound_schedule=False,
+-        loss_scale=10.0,  # Edge delta (nano=1.0); Cosmos3-Edge.yaml loss_scale: 10.0
++        loss_scale=1.0,  # 2026-11-04: default aligned with nano/super (1.0); upstream Cosmos3-Edge.yaml uses 10.0 -> pass ++model.config.rectified_flow_training_config.loss_scale=10.0 when wanted
+         normalize_loss_by_active=False,
+         shift={"256": 3, "480": 5, "720": 10},
+         shift_action=None,
+diff --git a/cosmos_framework/configs/base/experiment/sft/models/nano_model_config.py b/cosmos_framework/configs/base/experiment/sft/models/nano_model_config.py
+index 39dbb53..315b455 100644
+--- a/cosmos_framework/configs/base/experiment/sft/models/nano_model_config.py
++++ b/cosmos_framework/configs/base/experiment/sft/models/nano_model_config.py
+@@ -16,6 +16,9 @@ from cosmos_framework.configs.base.defaults.reasoner import (
+ )
+ from cosmos_framework.model.generator.mot.unified_mot import Qwen3VLMoTConfig, Qwen3VLTextForCausalLM
+ from cosmos_framework.utils.lazy_config import LazyCall as L
++import os
++PRETRAINED_MODEL_PATH = os.environ.get("PRETRAINED_MODEL_PATH", "")
++
+ 
+ NANO_MODEL_CONFIG = dict(
+     # Mirrors the released Cosmos3-Nano checkpoint, which ships real (DROID-trained)
+@@ -112,7 +115,7 @@ NANO_MODEL_CONFIG = dict(
+     ),
+     vlm_config=dict(
+         layer_module="Qwen2MoTDecoderLayer",
+-        model_name="Qwen/Qwen3-VL-8B-Instruct",
++        model_name=PRETRAINED_MODEL_PATH,
+         tie_word_embeddings=False,
+         use_system_prompt=False,
+         pretrained_weights=dict(
+@@ -140,7 +143,7 @@ NANO_MODEL_CONFIG = dict(
+         ),
+         tokenizer=L(create_qwen2_tokenizer_with_download)(
+             config_variant="hf",
+-            pretrained_model_name="Qwen/Qwen3-VL-8B-Instruct",
++            pretrained_model_name=PRETRAINED_MODEL_PATH,
+         ),
+     ),
+ )
+diff --git a/cosmos_framework/configs/base/experiment/sft/models/super_model_config.py b/cosmos_framework/configs/base/experiment/sft/models/super_model_config.py
+index db81b52..378b3b3 100644
+--- a/cosmos_framework/configs/base/experiment/sft/models/super_model_config.py
++++ b/cosmos_framework/configs/base/experiment/sft/models/super_model_config.py
+@@ -32,6 +32,9 @@ from cosmos_framework.configs.base.defaults.reasoner import (
+ )
+ from cosmos_framework.model.generator.mot.unified_mot import Qwen3VLMoTConfig, Qwen3VLTextForCausalLM
+ 
++import os
++PRETRAINED_MODEL_PATH = os.environ.get("PRETRAINED_MODEL_PATH", "")
++
+ 
+ SUPER_MODEL_CONFIG = dict(
+     action_gen=False,
+@@ -157,7 +160,7 @@ SUPER_MODEL_CONFIG = dict(
+         ),
+         tokenizer=L(create_qwen2_tokenizer_with_download)(
+             config_variant="hf",
+-            pretrained_model_name="Qwen/Qwen3-VL-32B-Instruct",
++            pretrained_model_name=PRETRAINED_MODEL_PATH,
+         ),
+     ),
+ )
+diff --git a/cosmos_framework/model/attention/flash2/__init__.py b/cosmos_framework/model/attention/flash2/__init__.py
+index 85c7cbc..03b57a2 100644
+--- a/cosmos_framework/model/attention/flash2/__init__.py
++++ b/cosmos_framework/model/attention/flash2/__init__.py
+@@ -21,14 +21,8 @@ FLASH_ATTENTION_V2_MAX_VERSION = "2.7.4.post1"
+ 
+ 
+ def flash2_supported() -> bool:
+-    """
+-    Returns whether Flash Attention is supported in this environment.
+-    Requirements are:
+-        * Presence of CUDA Runtime (via PyTorch)
+-        * Presence of Flash Attention, meeting minimum version requirements
+-
+-    This check guards imports / dependencies on the Flash Attention package.
+-    """
++    if is_npu_environment():
++        return True
+     if not torch.cuda.is_available():
+         log.debug("Flash Attention v2 is not supported because PyTorch did not detect CUDA runtime.")
+         return False
+@@ -62,6 +56,14 @@ def flash2_supported() -> bool:
+     return True
+ 
+ 
++def is_npu_environment() -> bool:
++    try:
++        import torch_npu  # noqa: F401
++        return True
++    except ImportError:
++        return False
++
++
+ FLASH2_SUPPORTED = flash2_supported()
+ 
+ if FLASH2_SUPPORTED:
+@@ -70,4 +72,4 @@ if FLASH2_SUPPORTED:
+ else:
+     from cosmos_framework.model.attention.flash2.stubs import flash2_attention
+ 
+-__all__ = ["flash2_attention", "FLASH2_SUPPORTED"]
++__all__ = ["flash2_attention", "FLASH2_SUPPORTED", "is_npu_environment"]
+diff --git a/cosmos_framework/model/attention/flash2/checks.py b/cosmos_framework/model/attention/flash2/checks.py
+index 73fef61..12ad501 100644
+--- a/cosmos_framework/model/attention/flash2/checks.py
++++ b/cosmos_framework/model/attention/flash2/checks.py
+@@ -13,12 +13,16 @@ from functools import partial
+ import torch
+ 
+ from cosmos_framework.model.attention.checks import attention_param_checks, attention_tensor_checks
+-from cosmos_framework.model.attention.flash2 import FLASH2_SUPPORTED
++from cosmos_framework.model.attention.flash2 import FLASH2_SUPPORTED, is_npu_environment
+ from cosmos_framework.model.attention.flash2.meta import get_bwd_dtypes, get_fwd_dtypes
+ from cosmos_framework.model.attention.masks import CausalType
+ from cosmos_framework.model.attention.utils import get_arch_tag, log_or_raise_error
+ 
+ 
++def _device_is_npu(device: torch.device) -> bool:
++    return is_npu_environment() and device.type == "npu"
++
++
+ def flash2_attention_check(
+     query_shape: torch.Size,
+     key_shape: torch.Size,
+@@ -75,7 +79,10 @@ def flash2_attention_check(
+         )
+         return False
+ 
+-    if is_varlen:
++    if _device_is_npu(device):
++        # NPU backend supports varlen via TND layout; skip the CUDA-specific varlen ban.
++        pass
++    elif is_varlen:
+         target_fn(
+             "Flash Attention v2 (flash2) varlen is banned due to instability. Please choose another backend.",
+             exception=ValueError,
+@@ -111,7 +118,7 @@ def flash2_attention_check(
+         causal_type=causal_type,
+     )
+ 
+-    if is_causal and causal_type not in [CausalType.BottomRight, CausalType.DontCare]:
++    if not _device_is_npu(device) and is_causal and causal_type not in [CausalType.BottomRight, CausalType.DontCare]:
+         target_fn("Flash Attention v2 only supports bottom-right causal masking.", exception=RuntimeError)
+         return False
+ 
+diff --git a/cosmos_framework/model/attention/flash2/functions.py b/cosmos_framework/model/attention/flash2/functions.py
+index 2d1f491..c96cda1 100644
+--- a/cosmos_framework/model/attention/flash2/functions.py
++++ b/cosmos_framework/model/attention/flash2/functions.py
+@@ -9,14 +9,95 @@ Flash Attention v2 (flash2) Backend: intermediate APIs
+ Only safe to import when FLASH2_SUPPORTED is True.
+ """
+ 
+-from flash_attn.flash_attn_interface import flash_attn_func, flash_attn_varlen_func
++import os
++import warnings
++
++import torch
+ from torch import Tensor
+ 
++from cosmos_framework.model.attention.flash2 import is_npu_environment
++
++# Suppress triton deprecation warning that floods logs on NPU
++warnings.filterwarnings("ignore", message="tl.where with a non-boolean condition")
++
+ from cosmos_framework.model.attention.checks import assert_universal_tensor_checks
+ from cosmos_framework.model.attention.flash2.checks import flash2_attention_check
+ from cosmos_framework.model.attention.masks import CausalType
+ from cosmos_framework.model.attention.utils.environment import is_torch_compiling
+ 
++_IS_NPU = is_npu_environment()
++
++if _IS_NPU:
++    from torch_npu import npu_fusion_attention
++
++    _NPU_FA2_SPARSE_MODE = int(os.getenv("NPU_FA2_SPARSE_MODE", default=3))
++    _attn_mask_npu_cache: dict = {}
++
++    def _get_attn_mask_npu(device):
++        key = hash(device)
++        if key not in _attn_mask_npu_cache:
++            _attn_mask_npu_cache[key] = torch.triu(torch.ones([2048, 2048], device=device, dtype=torch.bool), diagonal=1)
++        return _attn_mask_npu_cache[key]
++
++
++    def _npu_attention_impl(query, key, value, is_varlen, cumulative_seqlen_Q, cumulative_seqlen_KV,
++                            max_seqlen_Q, max_seqlen_KV, scale, is_causal, backend_kwargs):
++        if is_varlen:
++            assert query.shape[0] == key.shape[0] == value.shape[0] == 1
++            q = query.squeeze(0)
++            k = key.squeeze(0)
++            v = value.squeeze(0)
++            assert q.dim() == k.dim() == v.dim() == 3
++
++            actual_seq_qlen = tuple(cumulative_seqlen_Q[1:].cpu().numpy().tolist())
++            actual_seq_kvlen = tuple(cumulative_seqlen_KV[1:].cpu().numpy().tolist())
++            if is_causal:
++                attn_mask = _get_attn_mask_npu(query.device)
++                out = npu_fusion_attention(
++                    q, k, v, q.shape[1],
++                    pse=None, padding_mask=None,
++                    atten_mask=attn_mask,
++                    scale=scale, keep_prob=1.0,
++                    input_layout="TND",
++                    actual_seq_qlen=actual_seq_qlen,
++                    actual_seq_kvlen=actual_seq_kvlen,
++                    sparse_mode=_NPU_FA2_SPARSE_MODE,
++                )[0]
++            else:
++                out = npu_fusion_attention(
++                    q, k, v, q.shape[1],
++                    pse=None, atten_mask=None,
++                    scale=scale, keep_prob=1.0,
++                    input_layout="TND",
++                    actual_seq_qlen=actual_seq_qlen,
++                    actual_seq_kvlen=actual_seq_kvlen,
++                )[0]
++
++            output = out.unsqueeze(0)
++            lse = None
++        else:
++            if is_causal:
++                attn_mask = _get_attn_mask_npu(query.device)
++                out = npu_fusion_attention(
++                    query, key, value, query.shape[2], "BSND",
++                    keep_prob=1.0, scale=scale,
++                    atten_mask=attn_mask,
++                    sparse_mode=_NPU_FA2_SPARSE_MODE,
++                )[0]
++            else:
++                out = npu_fusion_attention(
++                    query, key, value, query.shape[2], "BSND",
++                    keep_prob=1.0, scale=scale,
++                )[0]
++            output = out
++
++            # LSE computation skipped on NPU — not supported by npu_fusion_attention
++            lse = None
++
++        return output, lse
++else:
++    from flash_attn.flash_attn_interface import flash_attn_func, flash_attn_varlen_func
++
+ 
+ def flash2_attention(
+     query: Tensor,
+@@ -122,13 +203,18 @@ def flash2_attention(
+             )
+ 
+     scale = scale if scale is not None else query.shape[-1] ** -0.5
++    if return_lse and _IS_NPU:
++        raise NotImplementedError(
++            "LSE (logsumexp) is not supported by the NPU backend."
++        )
+ 
+-    if is_varlen:
++    if _IS_NPU:
++        output, lse_ = _npu_attention_impl(
++            query, key, value, is_varlen, cumulative_seqlen_Q, cumulative_seqlen_KV,
++            max_seqlen_Q, max_seqlen_KV, scale, is_causal, backend_kwargs,
++        )
++    elif is_varlen:
+         assert query.shape[0] == key.shape[0] == value.shape[0] == 1
+-        q = query.squeeze(0)  # [total_tokens,H,D]
+-        k = key.squeeze(0)  # [total_tokens,Hkv,D]
+-        v = value.squeeze(0)  # [total_tokens,Hkv,Dv]
+-        assert q.dim() == k.dim() == v.dim() == 3
+         out, lse_, _ = flash_attn_varlen_func(
+             q=query.squeeze(0),
+             k=key.squeeze(0),
+@@ -142,45 +228,27 @@ def flash2_attention(
+             return_attn_probs=True,
+             deterministic=deterministic,
+             **backend_kwargs,
+-            # window_size=(-1, -1),
+-            # dropout_p=0.0,
+-            # softcap=0.0, # 0.0 means deactivated
+-            # alibi_slopes=None,
+-            # block_table=None,
+         )
+-        assert out.dim() == 3  # [total_tokens,H,Dv]
+-        assert lse_.dim() == 2  # [H,total_tokens]
+-
+-        output = out.unsqueeze(0)  # [1,total_tokens,H,Dv]
+-        lse = lse_.unsqueeze(0)  # [1,H,total_tokens]
++        assert out.dim() == 3
++        assert lse_.dim() == 2
++        output = out.unsqueeze(0)
++        lse_ = lse_.unsqueeze(0)
+ 
+     else:
+-        output, lse, _ = flash_attn_func(  # output: [B,N,H,Dv], lse: [B,H,N]
+-            q=query,
+-            k=key,
+-            v=value,
+-            softmax_scale=scale,
+-            causal=is_causal,
+-            return_attn_probs=True,
+-            deterministic=deterministic,
++        output, lse_, _ = flash_attn_func(
++            q=query, k=key, v=value,
++            softmax_scale=scale, causal=is_causal,
++            return_attn_probs=True, deterministic=deterministic,
+             **backend_kwargs,
+-            # window_size=(-1, -1),
+-            # dropout_p=0.0,
+-            # softcap=0.0, # 0.0 means deactivated
+-            # alibi_slopes=None,
+         )
+ 
+     assert isinstance(output, Tensor)
+-    assert isinstance(lse, Tensor)
+-    assert output.dim() == 4  # [B,N,H,Dv] or [1,total_tokens,H,Dv]
+-    assert lse.dim() == 3  # [B,H,N] or [1,H,total_tokens]
++    assert output.dim() == 4
+ 
+-    # NOTE: Do NOT call .contiguous on LSE, otherwise Attention Merging backward pass will be
+-    # incorrect. All output and lse tensors passed into `merge_attentions` must have the same data
+-    # pointer as their corresponding attention autograd ops!
+-    lse = lse.permute(0, 2, 1)  # [B,N,H] or [1,total_tokens,H]
++    if lse_ is not None:
++        assert lse_.dim() == 3
++        lse_ = lse_.permute(0, 2, 1)
+ 
+     if return_lse:
+-        return output, lse
+-
++        return output, lse_
+     return output
+diff --git a/cosmos_framework/model/attention/frontend.py b/cosmos_framework/model/attention/frontend.py
+index dfc9386..8c525a1 100644
+--- a/cosmos_framework/model/attention/frontend.py
++++ b/cosmos_framework/model/attention/frontend.py
+@@ -203,7 +203,6 @@ def attention(
+ 
+     if backend is not None and backend not in BACKEND_MAP:
+         raise ValueError(f"Selected {backend=}, but available choices are {BACKEND_MAP.keys()}. ")
+-
+     compatible_backend = choose_backend(
+         query_shape=query.shape,
+         key_shape=key.shape,
+diff --git a/cosmos_framework/model/attention/utils/__init__.py b/cosmos_framework/model/attention/utils/__init__.py
+index e7aece5..edcf22b 100644
+--- a/cosmos_framework/model/attention/utils/__init__.py
++++ b/cosmos_framework/model/attention/utils/__init__.py
+@@ -16,20 +16,32 @@ from cosmos_framework.model.attention.utils.determinism import torch_determinist
+ from cosmos_framework.model.attention.utils.environment import is_torch_compiling
+ from cosmos_framework.model.attention.utils.safe_ops import log
+ 
++ARCH_TAG_AMPERE = 80
+ 
+ def get_arch_tag(device: torch.device | None = None) -> int:
+     """
+-    Returns the compute capability of a given torch device if it's a CUDA device, otherwise returns 0.
++    Returns the compute capability (arch tag) of a given torch device.
++
++    For CUDA devices the value is the SM compute capability (e.g. 90 for
++    Hopper, 80 for Ampere). NPU devices (Ascend) have no compute capability,
++    so they are mapped to the Ampere arch tag (80) — the lowest value that
++    enables the flash2 / natten backends (see backends.get_backend_list and
++    flash2/meta.get_fwd_dtypes). Any other or unavailable device returns 0.
+ 
+     Args:
+         device (torch.device | None): torch device. Uses default device if None.
+ 
+     Returns:
+-        device_cc (int): compute capability in the SmXXX format (i.e. 90 for Hopper).
++        device_cc (int): compute capability in the SmXXX format (i.e. 90 for Hopper),
++                         or 80 for NPU devices, or 0 for unsupported devices.
+     """
+-    if torch.cuda.is_available() and torch.version.cuda and (device is None or device.type == "cuda"):
+-        major, minor = torch.cuda.get_device_capability(device)
+-        return major * 10 + minor
++    if torch.cuda.is_available():
++        if torch.version.cuda and (device is None or device.type == "cuda"):
++            major, minor = torch.cuda.get_device_capability(device)
++            return major * 10 + minor
++        return ARCH_TAG_AMPERE
++    if device is not None and device.type == "npu":
++        return ARCH_TAG_AMPERE
+     return 0
+ 
+ 
+diff --git a/cosmos_framework/model/generator/hf_model.py b/cosmos_framework/model/generator/hf_model.py
+index e875e86..83ac016 100644
+--- a/cosmos_framework/model/generator/hf_model.py
++++ b/cosmos_framework/model/generator/hf_model.py
+@@ -515,7 +515,10 @@ class HFModel(nn.Module):
+             dropped = sorted(set(kwargs) - forward_keys)
+             log.info(f"HFModel: dropping non-forward batch keys {dropped} before {type(self.model).__name__}.forward")
+             self._logged_dropped_forward_keys = True
+-        if self.hf_config.model_type in {"nemotron_vl", "nemotron_siglip2"}:
++        if self.hf_config.model_type in {"nemotron_vl", "nemotron_siglip2", "cosmos3_edge"}:
++            # cosmos3_edge 复用 SigLIP2 视觉塔 + 右 padding/causal 语义：
++            # get_rope_index 在有 attention_mask 时剔除 padding 位置，返回的
++            # position_ids 比 inputs_embeds 短，导致 mRoPE 形状不匹配（1664 vs 1659）。
+             filtered.pop("attention_mask", None)
+         filtered["use_cache"] = False
+         maybe_dump_pre_forward(self.model, filtered, probe_step, probe_tag)
+diff --git a/cosmos_framework/model/generator/mot/attention_test.py b/cosmos_framework/model/generator/mot/attention_test.py
+index 9cc3106..9aee439 100644
+--- a/cosmos_framework/model/generator/mot/attention_test.py
++++ b/cosmos_framework/model/generator/mot/attention_test.py
+@@ -10,6 +10,9 @@ from typing import cast
+ 
+ import pytest
+ import torch
++import torch_npu
++from torch_npu.contrib import transfer_to_npu
++
+ from torch.nn.attention.flex_attention import BlockMask
+ 
+ import cosmos_framework.model.generator.mot.attention as attention
+@@ -119,9 +122,9 @@ def _test_attention_impls(
+     fn_1 = IMPL_TO_FN[impl_1]
+     fn_2 = IMPL_TO_FN[impl_2]
+ 
+-    use_compile = True
++    use_compile = False
+     test_backward: bool = True
+-    device = torch.device("cuda")
++    device = torch.device("npu")
+     num_q_heads = 32
+     num_kv_heads = 4
+     head_dim = 128
+diff --git a/cosmos_framework/model/generator/mot/unified_mot.py b/cosmos_framework/model/generator/mot/unified_mot.py
+index 038ca7d..e14240e 100644
+--- a/cosmos_framework/model/generator/mot/unified_mot.py
++++ b/cosmos_framework/model/generator/mot/unified_mot.py
+@@ -1,3 +1,4 @@
++import re
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
+ 
+@@ -1095,6 +1096,22 @@ def _real_token_mask(num_rows: int, num_real_tokens: int, device: torch.device)
+     return torch.arange(num_rows, device=device) < num_real_tokens
+ 
+ 
++# Params attached to the und side whose gradient does NOT depend on d(hidden_und):
++# the K-side norm, whose gradient comes from dK.
++_UND_PARAM_EXEMPT = ("k_norm_und_for_gen",)
++
++
++def _is_und_path_param(name: str) -> bool:
++    """Whether this param belongs to the und path whose gradient flows through d(hidden_und)."""
++    if "_moe_gen" in name or "to_add_out" in name or "norm_added_" in name:
++        return False
++    if re.search(r"(^|\.)add_", name):        # add_q_proj / add_k_proj / add_v_proj
++        return False
++    if any(k in name for k in _UND_PARAM_EXEMPT):
++        return False
++    return True
++
++
+ class MoTDecoderLayer(nn.Module):
+     """
+     Unified MoT (Mixture of Transformers) decoder layer.
+@@ -1158,6 +1175,26 @@ class MoTDecoderLayer(nn.Module):
+         self.post_attention_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+         self.lbl_config: LBLConfig = lbl_config or LBLConfig()
+ 
++    def _should_detach_und(self) -> bool:
++        """Whether the frozen tower's dgrad can be cut at this layer.
++
++        Criterion: does the und side still hold a *trainable* param whose gradient
++        depends on d(hidden_und)?  Params named `_moe_gen` / `add_` / `to_add_out`
++        belong to the generation tower; `k_norm_und_for_gen` lives on the und side
++        but acts on K, so its gradient comes from dK and does not need d(hidden_und).
++        """
++        if getattr(self, "_und_frozen", None) is None:
++            trainable_und = False
++            try:
++                for _n, _p in self.named_parameters():
++                    if _p.requires_grad and _is_und_path_param(_n):
++                        trainable_und = True
++                        break
++            except Exception:  # pragma: no cover - defensive
++                trainable_und = True
++            self._und_frozen = not trainable_und
++        return self._und_frozen
++
+     def forward(
+         self,
+         input: SequencePack,
+@@ -1183,6 +1220,16 @@ class MoTDecoderLayer(nn.Module):
+             memory_value: Read-only tensor container from MemoryState.read_for_layer().
+             gen_only: When True, skip the understanding pathway (und K/V come from cache).
+         """
++        # Detach the frozen tower's hidden state at the layer entry.
++        # Rationale: MoT packs both towers into one SequencePack and the slices inherit
++        # requires_grad from the parent, so gradients from the gen half still propagate
++        # dgrad through the whole und tower even when it is frozen and those grads are
++        # never consumed.  That wastes a full GEMM pass.
++        if self._should_detach_und():
++            input = from_und_gen_splits(
++                get_und_seq(input).detach(), get_gen_seq(input), input
++            )
++
+         # Pre-Attention layernorm
+         pack_norm_out = from_und_gen_splits(
+             self.input_layernorm(get_und_seq(input)),  # [N_und,hidden_size]
+diff --git a/cosmos_framework/model/generator/omni_mot_model.py b/cosmos_framework/model/generator/omni_mot_model.py
+index 6fe9613..61c5eea 100644
+--- a/cosmos_framework/model/generator/omni_mot_model.py
++++ b/cosmos_framework/model/generator/omni_mot_model.py
+@@ -454,13 +454,10 @@ class OmniMoTModel(ImaginaireModel):
+ 
+         with misc.timer("meta to cuda and broadcast model states"):
+             net.to_empty(device=DEVICE)
+-            if DEVICE == Device.CUDA:
+-                # Weight initialization is not needed for other devices (cpu,
+-                # meta), since they are only for checkpoint conversion and smoke
+-                # tests.
+-                net.init_weights(buffer_device=DEVICE)
+-                if lora_enabled:
+-                    self._init_lora_weights_post_materialization(net)
++            # Weight initialization for NPU/cuda.
++            net.init_weights(buffer_device=DEVICE)
++            if lora_enabled:
++                self._init_lora_weights_post_materialization(net)
+ 
+         return net
+ 
+@@ -1081,6 +1078,19 @@ class OmniMoTModel(ImaginaireModel):
+             gen_data_clean.raw_state_vision = None
+         return input_text_indexes, sequence_plans, gen_data_clean, memory_info, data_resolutions, vae_pixel_shapes
+ 
++    @staticmethod
++    def _to_npu_payload(obj):
++        """Recursively move tensors inside a CP payload tree to NPU."""
++        if isinstance(obj, torch.Tensor):
++            return obj.npu()
++        if isinstance(obj, dict):
++            return {k: OmniMoTModel._to_npu_payload(v) for k, v in obj.items()}
++        if isinstance(obj, list):
++            return [OmniMoTModel._to_npu_payload(v) for v in obj]
++        if isinstance(obj, tuple):
++            return tuple(OmniMoTModel._to_npu_payload(v) for v in obj)
++        return obj
++
+     @staticmethod
+     def _pack_training_payload(
+         input_text_indexes: list[list[int]],
+@@ -1098,14 +1108,14 @@ class OmniMoTModel(ImaginaireModel):
+         # Raw pixels/audio/action/LiDAR are unused after tokenization; omit them from the CP cache.
+         for key in ("raw_state_vision", "raw_state_sound", "raw_state_action", "raw_state_lidar"):
+             gen_data_clean_payload.pop(key)
+-        return {
++        return OmniMoTModel._to_npu_payload({
+             "input_text_indexes": input_text_indexes,
+             "sequence_plans": [dataclasses.asdict(plan) for plan in sequence_plans],
+             "gen_data_clean": gen_data_clean_payload,
+             "memory_info": memory_info,
+             "data_resolutions": data_resolutions,
+             "vae_pixel_shapes": vae_pixel_shapes,
+-        }
++        })
+ 
+     @staticmethod
+     def _unpack_training_payload(
+@@ -4303,15 +4313,21 @@ class OmniMoTModel(ImaginaireModel):
+                         num_views_per_vision_item,
+                         frames_per_vision_item_optional,
+                     )
+-            return [
+-                self._encode_vision_item(state, num_views=num_views, frames_per_view=frames_per_view)
+-                for state, num_views, frames_per_view in zip(
+-                    raw_state_vision,
+-                    num_views_per_vision_item,
+-                    frames_per_vision_item_optional,
+-                    strict=True,
+-                )
+-            ]
++            _ab_uuids = getattr(self, "_ab_uuids", None)
++            _ab_tok = self.tokenizer_vision_gen
++            _ab_use = _ab_uuids is not None and len(_ab_uuids) == len(raw_state_vision)
++            _ab_out = []
++            for _ab_i, (_ab_state, _ab_views, _ab_fpv) in enumerate(zip(
++                    raw_state_vision, num_views_per_vision_item, frames_per_vision_item_optional, strict=True)):
++                if _ab_use and _ab_tok is not None:
++                    _ab_tok._ab_key = str(_ab_uuids[_ab_i])
++                try:
++                    _ab_out.append(self._encode_vision_item(_ab_state, num_views=_ab_views,
++                                                            frames_per_view=_ab_fpv))
++                finally:
++                    if _ab_tok is not None:
++                        _ab_tok._ab_key = None
++            return _ab_out
+ 
+         # The prefix-encode optimization zero-fills the generated (pure-noise) latent
+         # frames that the condition_mask blend later discards. That is only valid when
+@@ -4509,6 +4525,19 @@ class OmniMoTModel(ImaginaireModel):
+                     )
+                 raw_state_vision.append(item)
+ 
++        _ab_keys = None
++        if isinstance(data_batch, dict) and "__key__" in data_batch:
++            try:
++                _k = data_batch["__key__"]
++                _ci = data_batch.get("chunk_index")
++                _fs = data_batch.get("frame_start")
++                _ab_keys = [
++                    f"{_k[i]}|{_ci[i] if _ci is not None else 0}|{_fs[i] if _fs is not None else 0}"
++                    for i in range(len(_k))
++                ]
++            except Exception:
++                _ab_keys = None
++        self._ab_uuids = _ab_keys
+         x0_tokens_vision = self._encode_vision_x0_tokens(
+             raw_state_vision,
+             num_vision_items_per_sample,
+diff --git a/cosmos_framework/model/generator/reasoner/cosmos3_edge/modeling_cosmos3_edge.py b/cosmos_framework/model/generator/reasoner/cosmos3_edge/modeling_cosmos3_edge.py
+index f107c9b..9de72f8 100644
+--- a/cosmos_framework/model/generator/reasoner/cosmos3_edge/modeling_cosmos3_edge.py
++++ b/cosmos_framework/model/generator/reasoner/cosmos3_edge/modeling_cosmos3_edge.py
+@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional, Tuple, Union
+ 
+ import torch
+ import torch.nn.functional as F
++import torch_npu  # noqa: F401  (fused RMSNorm)
+ from torch import nn
+ from torch.nn import CrossEntropyLoss
+ from torch.nn.utils.rnn import pad_sequence
+@@ -60,11 +61,11 @@ class Cosmos3EdgeRMSNorm(nn.Module):
+         self.variance_epsilon = eps
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        input_dtype = hidden_states.dtype
+-        hidden_states = hidden_states.to(torch.float32)
+-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+-        return (self.weight.to(torch.float32) * hidden_states).to(input_dtype)
++        # npu_rms_norm already reduces in fp32, so feed the tensor directly; the
++        # extra .to(float32)/.to(bf16) wrappers only add two full-tensor casts.
++        return torch_npu.npu_rms_norm(
++            hidden_states, self.weight, epsilon=self.variance_epsilon
++        )[0]
+ 
+ 
+ class Cosmos3EdgeTextAttention(nn.Module):
+diff --git a/cosmos_framework/model/generator/reasoner/nemotron_3_dense_vl/nemotron_3_dense_vl.py b/cosmos_framework/model/generator/reasoner/nemotron_3_dense_vl/nemotron_3_dense_vl.py
+index 6fc56f7..d94141f 100644
+--- a/cosmos_framework/model/generator/reasoner/nemotron_3_dense_vl/nemotron_3_dense_vl.py
++++ b/cosmos_framework/model/generator/reasoner/nemotron_3_dense_vl/nemotron_3_dense_vl.py
+@@ -9,6 +9,7 @@ import functools
+ 
+ import torch
+ import torch.nn.functional as F
++import torch_npu  # noqa: F401  (fused rope / rmsnorm)
+ from torch import nn
+ from transformers.activations import ACT2FN
+ 
+@@ -39,6 +40,12 @@ def apply_rotary_pos_emb_partial(
+     cos = cos.unsqueeze(unsqueeze_dim)
+     sin = sin.unsqueeze(unsqueeze_dim)
+     rot_dim = cos.shape[-1]
++    if rot_dim == q.shape[-1]:
++        # full rotation: one fused kernel instead of mul/rotate_half/add/concat
++        return (
++            torch_npu.npu_rotary_mul(q, cos, sin),
++            torch_npu.npu_rotary_mul(k, cos, sin),
++        )
+     q_rot, q_pass = q[..., :rot_dim], q[..., rot_dim:]
+     k_rot, k_pass = k[..., :rot_dim], k[..., rot_dim:]
+     q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
+@@ -53,11 +60,11 @@ class Nemotron3DenseVLRMSNorm(nn.Module):
+         self.variance_epsilon = eps
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        input_dtype = hidden_states.dtype
+-        hidden_states = hidden_states.to(torch.float32)
+-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+-        return (self.weight.to(torch.float32) * hidden_states).to(input_dtype)
++        # npu_rms_norm already reduces in fp32, so feed the tensor directly; the
++        # extra .to(float32)/.to(bf16) wrappers only add two full-tensor casts.
++        return torch_npu.npu_rms_norm(
++            hidden_states, self.weight, epsilon=self.variance_epsilon
++        )[0]
+ 
+     def extra_repr(self) -> str:
+         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
+diff --git a/cosmos_framework/model/generator/reasoner/qwen3_vl/qwen3_vl.py b/cosmos_framework/model/generator/reasoner/qwen3_vl/qwen3_vl.py
+index 4a24c64..ea9bf7d 100644
+--- a/cosmos_framework/model/generator/reasoner/qwen3_vl/qwen3_vl.py
++++ b/cosmos_framework/model/generator/reasoner/qwen3_vl/qwen3_vl.py
+@@ -5,6 +5,7 @@
+ # This is adapted from src/transformers/models/qwen3_vl/modeling_qwen3_vl.py.
+ # Commit Hash: 41e5abac5cb49983a08ddef3e8645d6efd23c8f3
+ """PyTorch Qwen3-VL model."""
++import torch_npu
+ 
+ import functools
+ from dataclasses import dataclass
+@@ -151,8 +152,8 @@ def apply_rotary_pos_emb_vision(
+     orig_k_dtype = k.dtype
+     q, k = q.float(), k.float()
+     cos, sin = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()  # [N_vision,1,head_dim]
+-    q_embed = (q * cos) + (rotate_half(q) * sin)  # [N_vision,num_heads,head_dim]
+-    k_embed = (k * cos) + (rotate_half(k) * sin)  # [N_vision,num_heads,head_dim]
++    q_embed = torch_npu.npu_rotary_mul(q, cos, sin)
++    k_embed = torch_npu.npu_rotary_mul(k, cos, sin)
+     q_embed = q_embed.to(orig_q_dtype)
+     k_embed = k_embed.to(orig_k_dtype)
+     return q_embed, k_embed  # [N_vision,num_heads,head_dim], [N_vision,num_heads,head_dim]
+@@ -354,7 +355,8 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
+     @torch.no_grad()
+     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+     def forward(self, x, position_ids):
+-        assert self.inv_freq.dtype == torch.float32, f"inv_freq must be float32, but got {self.inv_freq.dtype}"
++        if self.inv_freq.dtype != torch.float32:
++            self.inv_freq = self.inv_freq.to(dtype=torch.float32)
+         assert position_ids.dtype in [torch.long, torch.float32], (
+             f"position_ids must be long or float32, but got {position_ids.dtype}"
+         )
+@@ -387,11 +389,8 @@ class Qwen3VLTextRMSNorm(nn.Module):
+         self.variance_epsilon = eps
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        input_dtype = hidden_states.dtype
+-        hidden_states = hidden_states.to(torch.float32)
+-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+-        return self.weight * hidden_states.to(input_dtype)
++        out = torch_npu.npu_rms_norm(hidden_states, self.weight, epsilon=self.variance_epsilon)[0]
++        return out
+ 
+     def extra_repr(self) -> str:
+         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
+@@ -419,6 +418,12 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+     """
+     cos = cos.unsqueeze(unsqueeze_dim)  # [B,1,N,head_dim]
+     sin = sin.unsqueeze(unsqueeze_dim)  # [B,1,N,head_dim]
++    if cos.shape[-1] == q.shape[-1]:
++        # fused rope: one kernel instead of mul/rotate_half(neg+cat)/add
++        return (
++            torch_npu.npu_rotary_mul(q, cos, sin),
++            torch_npu.npu_rotary_mul(k, cos, sin),
++        )
+     q_embed = (q * cos) + (rotate_half(q) * sin)  # [B,num_heads,N,head_dim]
+     k_embed = (k * cos) + (rotate_half(k) * sin)  # [B,num_kv_heads,N,head_dim]
+     return q_embed, k_embed  # [B,num_heads,N,head_dim], [B,num_kv_heads,N,head_dim]
+@@ -517,6 +522,20 @@ class Qwen3VLTextMLP(nn.Module):
+         self.act_fn = ACT2FN[config.hidden_act]
+ 
+     def forward(self, x):
++        # Merge the gate/up projections into one wide GEMM and apply
++        # npu_swiglu for silu(gate) * up (avoids a separate full Silu pass).
++        # The weights are concatenated per forward (inter*hidden*2, negligible
++        # compared to the activations).  Only used for SiLU without bias;
++        # everything else falls back to the original implementation.
++        if self.gate_proj.bias is None and self.up_proj.bias is None:
++            w = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)  # [2*inter, hidden]
++            packed = torch.nn.functional.linear(x, w)  # [tokens, 2*inter] = [gate | up]
++            try:
++                act = torch_npu.npu_swiglu(packed, dim=-1)  # silu(first half) * second half
++            except Exception:
++                g, u = packed.chunk(2, dim=-1)
++                act = torch.nn.functional.silu(g) * u
++            return self.down_proj(act)
+         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+         return down_proj
+ 
+diff --git a/cosmos_framework/model/generator/reasoner/qwen3_vl_moe/qwen3_vl_moe.py b/cosmos_framework/model/generator/reasoner/qwen3_vl_moe/qwen3_vl_moe.py
+index 1459dc3..dee7013 100644
+--- a/cosmos_framework/model/generator/reasoner/qwen3_vl_moe/qwen3_vl_moe.py
++++ b/cosmos_framework/model/generator/reasoner/qwen3_vl_moe/qwen3_vl_moe.py
+@@ -1658,7 +1658,8 @@ class Qwen3VLMoeTextRotaryEmbedding(nn.Module):
+     @torch.no_grad()
+     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+     def forward(self, x, position_ids):
+-        assert self.inv_freq.dtype == torch.float32, f"inv_freq must be float32, but got {self.inv_freq.dtype}"
++        if self.inv_freq.dtype != torch.float32:
++            self.inv_freq = self.inv_freq.to(dtype=torch.float32)
+         assert position_ids.dtype in [torch.long, torch.float32], (
+             f"position_ids must be long or float32, but got {position_ids.dtype}"
+         )
+diff --git a/cosmos_framework/model/generator/tokenizers/wan2pt2_vae_4x16x16.py b/cosmos_framework/model/generator/tokenizers/wan2pt2_vae_4x16x16.py
+index eb48656..f68bc3c 100644
+--- a/cosmos_framework/model/generator/tokenizers/wan2pt2_vae_4x16x16.py
++++ b/cosmos_framework/model/generator/tokenizers/wan2pt2_vae_4x16x16.py
+@@ -87,17 +87,23 @@ class CausalConv3d(nn.Conv3d):
+             2 * self.padding[0],
+             0,
+         )
++        self._spatial_pad = (self.padding[1], self.padding[2])
+         self.padding = (0, 0, 0)
+ 
+     def forward(self, x, cache_x=None):  # x: [B,C,T,H,W]
+-        padding = list(self._padding)
+         if cache_x is not None and self._padding[4] > 0:
+             cache_x = cache_x.to(x.device)
+             x = torch.cat([cache_x, x], dim=2)  # [B,C,T+cache_T,H,W]
+-            padding[4] -= cache_x.shape[2]
+-        x = F.pad(x, padding)  # [B,C,T_padded,H_padded,W_padded]
+-
+-        return super().forward(x)  # [B,out_C,T_out,H_out,W_out]
++        pad_t = self._padding[4]
++        if cache_x is not None:
++            pad_t -= cache_x.shape[2]
++        if pad_t > 0:
++            x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
++        return F.conv3d(
++            x, self.weight, self.bias, self.stride,
++            padding=(0, *self._spatial_pad),
++            dilation=self.dilation, groups=self.groups,
++        )
+ 
+ 
+ class RMS_norm(nn.Module):
+@@ -1514,7 +1520,25 @@ class Wan2pt2VAEInterface(VideoTokenizerInterface):
+         Returns:
+             Tensor of shape ``[B, z_dim, T//4, H//16, W//16]``.
+         """
+-        return self.model.encode(state)
++        # [uuid-cache] reuse the VAE latent for a vision item already encoded in this process
++        _ab_key = getattr(self, "_ab_key", None)
++        _ab_c = self.__dict__.get("_ab_cache")
++        if _ab_c is None:
++            _ab_c = {}
++            self.__dict__["_ab_cache"] = _ab_c
++            self.__dict__["_ab_stat"] = [0, 0, 0]  # hits, misses, calls
++        _st = self.__dict__["_ab_stat"]
++        _st[2] += 1
++        if _ab_key is not None and _ab_key in _ab_c:
++            _st[0] += 1
++            return _ab_c[_ab_key].to(state.device, non_blocking=True)
++        _ab_out = self.model.encode(state)
++        if _ab_key is not None:
++            if len(_ab_c) >= 4096:   # cap the cache so long runs stay bounded
++                _ab_c.clear()
++            _ab_c[_ab_key] = _ab_out.detach().to("cpu", non_blocking=True)
++            _st[1] += 1
++        return _ab_out
+ 
+     def decode(self, latent: torch.Tensor) -> torch.Tensor:
+         """Decode a batch of latent tensors.
+diff --git a/cosmos_framework/scripts/convert_model_to_dcp.py b/cosmos_framework/scripts/convert_model_to_dcp.py
+index 1a71f1c..2be32c6 100644
+--- a/cosmos_framework/scripts/convert_model_to_dcp.py
++++ b/cosmos_framework/scripts/convert_model_to_dcp.py
+@@ -11,7 +11,9 @@ init_script(
+     }
+ )
+ 
++import json
+ import math
++import os
+ import shutil
+ from typing import Annotated
+ 
+@@ -32,7 +34,10 @@ from cosmos_framework.utils.checkpoint_db import _CHECKPOINTS
+ 
+ 
+ _AVAE_REGISTRY_URI = "s3://bucket/pretrained/tokenizers/audio/avae"
+-
++_WAN_VAE_REGISTRY_URI = "s3://bucket/pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth"
++_QWEN3VL_TOKENIZER_HF_PATH = "Qwen/Qwen3-VL-8B-Instruct"
++# 离线相关的环境变量一律在调用点读取（不在 import 时求值），否则 import 之后再
++# export 不会生效，"_path" 会被静默写成空串。
+ 
+ def _redirect_avae_to_local(hf_path):
+     """Point the AVAE registry entry at hf_path/sound_tokenizer/.
+@@ -50,6 +55,101 @@ def _redirect_avae_to_local(hf_path):
+         avae.hf._path = str(sound_tokenizer_dir)
+ 
+ 
++def _redirect_qwen3vl_tokenizer(hf_path):
++    """Point every Qwen3-VL tokenizer registry entry at a local directory.
++
++    The directory defaults to the checkpoint being converted (``hf_path``), which
++    also ships the Qwen3-VL tokenizer files; ``$PRETRAINED_MODEL_PATH`` overrides
++    it when the tokenizer lives elsewhere.
++
++    NOTE: ``register_checkpoints`` registers each repository twice (s3 prefixes
++    ``cosmos3/pretrained/huggingface`` and ``cosmos_reason2/hf_models``), i.e. two
++    distinct ``CheckpointDirHf`` instances and four ``_CHECKPOINTS`` keys. All of
++    them must be redirected: stopping at the first match leaves the other prefix
++    pointing at the HF Hub, which then tries to download during model construction.
++    """
++    local_path = os.environ.get("PRETRAINED_MODEL_PATH") or str(hf_path)
++    assert os.path.isdir(local_path), f"tokenizer directory not found: {local_path}"
++    register_checkpoints()
++    redirected = 0
++    for ckpt in _CHECKPOINTS.values():
++        if ckpt.name != _QWEN3VL_TOKENIZER_HF_PATH or ckpt.hf is None:
++            continue
++        if ckpt.hf._path == local_path:
++            continue
++        ckpt.hf._path = local_path
++        redirected += 1
++    print(f"Redirected {redirected} Qwen3-VL tokenizer checkpoint(s) to {local_path}")
++
++
++def _redirect_wan_vae_to_local():
++    """Point the Wan2.2 VAE registry entry at the local VAE file.
++
++    Skipped when ``$WAN_VAE_PATH`` is unset: pre-seeding ``_path`` with an empty
++    string would be silently accepted by ``download()`` (it only re-downloads when
++    ``_path is None``) and surface later as a confusing relative-path error.
++    """
++    local_path = os.environ.get("WAN_VAE_PATH", "")
++    if not local_path:
++        print("WAN_VAE_PATH is not set; the Wan2.2 VAE will be resolved normally")
++        return
++    assert os.path.isfile(local_path), f"VAE file not found: {local_path}"
++    register_checkpoints()
++    ckpt = _CHECKPOINTS.get(_WAN_VAE_REGISTRY_URI)
++    if ckpt is None or ckpt.hf is None:
++        print(f"Wan2.2 VAE registry entry not found: {_WAN_VAE_REGISTRY_URI}")
++        return
++    ckpt.hf._path = local_path
++
++
++def _register_offline_processor_repository(hf_path, model_dict):
++    """Map the HF repository ids used by model construction to local directories.
++
++    ``cosmos_framework.data.generator.processors.build_processor_lazy`` builds a
++    ``CheckpointDirHf`` on the fly from ``vlm_config.tokenizer.repository`` (a
++    repository id baked into the source repo's ``config.json``, e.g.
++    ``nvidia/Cosmos3-Edge``). That instance never consults ``_CHECKPOINTS``, so the
++    ``_redirect_*`` helpers above cannot reach it and it would try to download the
++    repository from the HF Hub during hydra instantiation.
++
++    Registering the id in ``COSMOS_LOCAL_REPO_MAP`` makes
++    ``checkpoint_db._offline_local_repo`` resolve it to ``hf_path`` without
++    touching the config, so ``config.json`` in the exported DCP keeps the original
++    repository id and stays portable.
++    """
++    repository_ids: set[str] = set()
++
++    def _collect(node):
++        if isinstance(node, dict):
++            vlm_config = node.get("vlm_config")
++            if isinstance(vlm_config, dict):
++                tokenizer = vlm_config.get("tokenizer")
++                if isinstance(tokenizer, dict):
++                    repository_id = tokenizer.get("repository")
++                    if isinstance(repository_id, str) and repository_id:
++                        repository_ids.add(repository_id)
++            for value in node.values():
++                _collect(value)
++        elif isinstance(node, list):
++            for value in node:
++                _collect(value)
++
++    _collect(model_dict)
++    if not repository_ids:
++        return
++    try:
++        repo_map = json.loads(os.environ.get("COSMOS_LOCAL_REPO_MAP", "") or "{}")
++        assert isinstance(repo_map, dict)
++    except (json.JSONDecodeError, AssertionError):
++        repo_map = {}
++    for repository_id in repository_ids:
++        if os.path.isdir(repository_id):
++            continue
++        repo_map.setdefault(repository_id, str(hf_path))
++    os.environ["COSMOS_LOCAL_REPO_MAP"] = json.dumps(repo_map)
++    print(f"Offline repository map: {repo_map}")
++
++
+ class Args(pydantic.BaseModel):
+     checkpoint: CheckpointOverrides
+     """Hugging Face checkpoint."""
+@@ -62,7 +162,11 @@ def convert_model_to_dcp(args: Args):
+     checkpoint_config = args.checkpoint.build_checkpoint(checkpoints=OmniSetupOverrides.CHECKPOINTS)
+     hf_path = checkpoint_config.download_checkpoint()
+     _redirect_avae_to_local(hf_path)
++    _redirect_qwen3vl_tokenizer(hf_path)
++    _redirect_wan_vae_to_local()
+     model_dict = checkpoint_config.load_model_config_dict()
++    # 必须在模型构造（hydra 实例化 build_processor_lazy）之前登记。
++    _register_offline_processor_repository(hf_path, model_dict)
+     hf_config = Cosmos3OmniConfig(model=build_public_model_config(model_dict))
+     hf_model = Cosmos3OmniModel.from_pretrained_dcp(hf_path, config=hf_config)
+     state_dict = get_model_state_dict(hf_model.model)
+diff --git a/cosmos_framework/scripts/train.py b/cosmos_framework/scripts/train.py
+index 7e13750..8a4eb89 100644
+--- a/cosmos_framework/scripts/train.py
++++ b/cosmos_framework/scripts/train.py
+@@ -31,10 +31,37 @@ import traceback
+ import torch
+ from loguru import logger as logging
+ 
++import torch_npu  # noqa: F401
++from torch_npu.contrib import transfer_to_npu  # noqa: F401
++
+ from cosmos_framework.utils.config import Config
+ from cosmos_framework.utils.lazy_config import LazyConfig, instantiate
+ from cosmos_framework.utils.serialization import to_yaml
+ from cosmos_framework.utils import distributed
++
++
++# --- silence harmless EBUSY when multiprocessing removes its shared pymp-*
++# --- temp dir at interpreter shutdown (dataloader workers still hold it);
++# --- the stdlib onerror only swallows FileNotFoundError and raises EBUSY.
++try:
++    import multiprocessing.util as _mp_util
++
++    def _patched_remove_temp_dir(_rmtree, tempdir):
++        def _onerror(func, path, err_info):
++            exc = err_info[1] if len(err_info) > 1 else err_info[0]()
++            if isinstance(exc, FileNotFoundError):
++                return
++            if isinstance(exc, OSError) and exc.errno == 16 and "pymp-" in str(path):
++                return  # EBUSY: workers still attached; the dir is garbage anyway
++            raise
++        _rmtree(tempdir, onerror=_onerror)
++        _cp = _mp_util.process.current_process()
++        if _cp is not None:
++            _cp._config["tempdir"] = None
++
++    _mp_util._remove_temp_dir = _patched_remove_temp_dir
++except Exception:
++    pass
+ from cosmos_framework.utils.context_managers import data_loader_init, distributed_init, model_init
+ from cosmos_framework.utils.launch import log_reproducible_setup
+ from cosmos_framework.utils.training_telemetry import telemetry
+@@ -215,7 +242,11 @@ def launch(config: Config, args: argparse.Namespace) -> None:
+     # Create the dataloaders.
+     with data_loader_init():
+         dataloader_train = instantiate(config.dataloader_train)
+-        dataloader_val = instantiate(config.dataloader_val)
++        try:
++            dataloader_val = instantiate(config.dataloader_val)
++        except FileNotFoundError as e:
++            logging.warning(f"Validation data not found ({e}), running without validation.")
++            dataloader_val = None
+ 
+     # Start training
+     trainer.train(
+diff --git a/cosmos_framework/trainer/__init__.py b/cosmos_framework/trainer/__init__.py
+index 347caff..431304b 100644
+--- a/cosmos_framework/trainer/__init__.py
++++ b/cosmos_framework/trainer/__init__.py
+@@ -223,7 +223,7 @@ class ImaginaireTrainer:
+             cp_group = parallel_dims.cp_mesh.get_group()
+             collective_device = (
+                 torch.device("cuda", torch.cuda.current_device())
+-                if dist.get_backend(cp_group) == dist.Backend.NCCL
++                if dist.get_backend(cp_group) in (dist.Backend.NCCL, dist.Backend("hccl"))
+                 else torch.device("cpu")
+             )
+             stop_tensor = torch.tensor([local_stop], dtype=torch.uint8, device=collective_device)  # [1]
+@@ -382,7 +382,7 @@ class ImaginaireTrainer:
+                         self.checkpointer.save(model, optimizer, scheduler, grad_scaler, iteration=iteration)
+                     self.callbacks.on_training_step_end(model, data_batch, output_batch, loss, iteration=iteration)
+                     # Validation.
+-                    if self.config.trainer.run_validation and iteration % self.config.trainer.validation_iter == 0:
++                    if (self.config.trainer.run_validation and dataloader_val is not None and iteration % self.config.trainer.validation_iter == 0):
+                         self.validate(model, dataloader_val, iteration=iteration)
+                     # This iteration is successful; reset the timeout signal.
+                     signal.alarm(self.config.trainer.timeout_period)
+diff --git a/cosmos_framework/utils/checkpoint_db.py b/cosmos_framework/utils/checkpoint_db.py
+index 04edf15..773b2e5 100644
+--- a/cosmos_framework/utils/checkpoint_db.py
++++ b/cosmos_framework/utils/checkpoint_db.py
+@@ -215,6 +215,44 @@ class _CheckpointHf(_CheckpointUri, ABC):
+         return self._path
+ 
+ 
++def _offline_local_repo(repository: str) -> str | None:
++    """Resolve a Hugging Face repository id to a local path when running offline.
++
++    Returns ``None`` (default) so behaviour is identical to upstream unless one of
++    the following environment variables is set:
++
++    - ``COSMOS_LOCAL_REPO_MAP``: JSON object mapping ``"<repo-id>"`` to a local
++      directory or file, e.g. ``{"nvidia/Cosmos3-Edge": "/data/Cosmos3-Edge"}``.
++    - ``COSMOS_LOCAL_REPO_ROOT``: local root directory laid out as
++      ``<root>/<repo-id>``.
++
++    This covers every download entry point, including instances created on the fly
++    (``processors.build_processor_lazy``) that never consult ``_CHECKPOINTS``.
++    """
++    if not repository:
++        return None
++    raw_map = os.environ.get("COSMOS_LOCAL_REPO_MAP", "").strip()
++    if raw_map:
++        try:
++            parsed = json.loads(raw_map)
++        except json.JSONDecodeError as error:
++            raise ValueError(f"COSMOS_LOCAL_REPO_MAP is not valid JSON: {error}") from error
++        assert isinstance(parsed, dict), "COSMOS_LOCAL_REPO_MAP must be a JSON object"
++        mapped = parsed.get(repository)
++        if mapped is not None:
++            if os.path.exists(mapped):
++                log.info(f"Offline: using local path for {repository}: {mapped}")
++                return str(mapped)
++            log.warning(f"Offline: mapping for {repository} points to a missing path: {mapped}")
++    root = os.environ.get("COSMOS_LOCAL_REPO_ROOT", "").strip()
++    if root:
++        candidate = os.path.join(root, repository)
++        if os.path.exists(candidate):
++            log.info(f"Offline: using local path for {repository}: {candidate}")
++            return candidate
++    return None
++
++
+ class CheckpointFileHf(_CheckpointHf):
+     """Config for checkpoint file on Hugging Face."""
+ 
+@@ -224,6 +262,11 @@ class CheckpointFileHf(_CheckpointHf):
+     @override
+     def _download(self) -> str:
+         """Download checkpoint and return the local path."""
++        offline_path = _offline_local_repo(self.repository)
++        if offline_path is not None:
++            path = os.path.join(offline_path, self.filename) if os.path.isdir(offline_path) else offline_path
++            assert os.path.exists(path), path
++            return path
+         cmd_args = [
+             self.repository,
+             "--repo-type",
+@@ -256,6 +299,23 @@ class CheckpointDirHf(_CheckpointHf):
+     @override
+     def _download(self) -> str:
+         """Download checkpoint and return the local path."""
++        # 离线映射：COSMOS_LOCAL_REPO_MAP / COSMOS_LOCAL_REPO_ROOT 命中时直接复用本地路径，
++        # 覆盖那些现场构造、不查 _CHECKPOINTS 注册表的实例（如 build_processor_lazy）。
++        offline_path = _offline_local_repo(self.repository)
++        if offline_path is not None:
++            path = offline_path
++            if self.subdirectory:
++                path = os.path.join(path, self.subdirectory)
++            assert os.path.exists(path), path
++            return path
++        # 本地目录短路：repository 已是本地目录（如训练前的离线 backbone 下载目录）时
++        # 直接复用，不触发 uv/hf download（断网或复用预下载权重时必需）。
++        if os.path.isdir(self.repository):
++            path = self.repository
++            if self.subdirectory:
++                path = os.path.join(path, self.subdirectory)
++            assert os.path.exists(path), path
++            return path
+         include = list(self.include) or ["*"]
+         exclude = list(self.exclude)
+         if self.subdirectory:
+diff --git a/cosmos_framework/utils/device.py b/cosmos_framework/utils/device.py
+index f9e5d53..8916722 100644
+--- a/cosmos_framework/utils/device.py
++++ b/cosmos_framework/utils/device.py
+@@ -92,7 +92,11 @@ class Device:
+ 
+     def __init__(self, device_idx: int):
+         super().__init__()
+-        self.handle = pynvml.nvmlDeviceGetHandleByIndex(device_idx)
++        try:
++            pynvml.nvmlInit()
++            self.handle = pynvml.nvmlDeviceGetHandleByIndex(device_idx)
++        except pynvml.NVMLError:
++            self.handle = None
+ 
+     def get_name(self) -> str:
+         return pynvml.nvmlDeviceGetName(self.handle)
+diff --git a/cosmos_framework/utils/distributed.py b/cosmos_framework/utils/distributed.py
+index cefb305..55779ed 100644
+--- a/cosmos_framework/utils/distributed.py
++++ b/cosmos_framework/utils/distributed.py
+@@ -54,12 +54,11 @@ def init(store: dist.Store | None = None, backend: str | None = None) -> int | N
+         return torch.cuda.current_device()
+ 
+     # Set GPU affinity.
+-    pynvml.nvmlInit()
+     local_rank = int(os.getenv("LOCAL_RANK", 0))
+     try:
+         device = Device(local_rank)
+         os.sched_setaffinity(0, device.get_cpu_affinity())
+-    except pynvml.NVMLError as e:
++    except Exception as e:
+         log.warning(f"Failed to set device affinity: {e}")
+     # Set up distributed communication. CPU checkpoint conversion needs Gloo
+     # because NCCL cannot synchronize CPU-resident tokenizer or model tensors.
+@@ -81,7 +80,13 @@ def init(store: dist.Store | None = None, backend: str | None = None) -> int | N
+                 rank0_only=False,
+             )
+         if backend is None:
+-            backend = "nccl" if os.environ.get("COSMOS_DEVICE", "cuda").lower() == "cuda" else "gloo"
++            device = os.environ.get("COSMOS_DEVICE", "cuda").lower()
++            if device == "npu":
++                backend = "hccl"
++            elif device == "cuda":
++                backend = "nccl"
++            else:
++                backend = "gloo"
+         if store is not None:
+             dist.init_process_group(
+                 backend=backend,
+@@ -266,7 +271,7 @@ def ensure_world_communicator(timeout_sec: float | None = None) -> None:
+         timeout_sec = get_world_comm_timeout_sec()
+ 
+     rank = get_rank()
+-    on_cuda = dist.get_backend() == "nccl"
++    on_cuda = dist.get_backend() in ("nccl", "hccl")
+     log.info(
+         f"Building the {world_size}-rank world communicator (deadline {timeout_sec:.0f}s)",
+         rank0_only=False,
+@@ -525,6 +530,8 @@ def broadcast(tensor, src, group=None, async_op=False):
+     world_size = get_world_size()
+     if world_size < 2:
+         return tensor
++    if group is None:
++        group = dist.group.WORLD
+     dist.broadcast(tensor, src=src, group=group, async_op=async_op)
+ 
+ 
+@@ -763,7 +770,7 @@ def _extract_tensor_leaves(value: Any, min_tensor_bytes: int) -> tuple[Any, list
+             # Pickling a CUDA tensor preserves the source device index, so a tensor
+             # broadcast from cuda:0 would remain on cuda:0 in a cuda:1 process.
+             # Always use the direct path so receivers rebuild it on their current device.
+-            if tensor_bytes < min_tensor_bytes and current_value.device.type != "cuda":
++            if tensor_bytes < min_tensor_bytes and current_value.device.type not in {"cuda", "npu"}:
+                 return current_value
+             if current_value.layout != torch.strided:
+                 log.warning(f"Only strided tensors can be broadcast; skip layout={current_value.layout}.")
+@@ -888,8 +895,15 @@ def broadcast_object_list_optimized(
+     skeleton = skeleton_box[0]
+ 
+     backend = dist.get_backend(group)
+-    if backend == dist.Backend.NCCL:
+-        collective_device = device or torch.device("cuda", torch.cuda.current_device())
++    if backend in (dist.Backend.NCCL, dist.Backend("hccl")):
++        if device is not None:
++            collective_device = device
++        elif backend == dist.Backend("hccl"):
++            import torch_npu  # noqa: F401  (ensure NPU backend is registered)
++
++            collective_device = torch.device("npu", torch.npu.current_device())
++        else:
++            collective_device = torch.device("cuda", torch.cuda.current_device())
+     else:
+         collective_device = torch.device("cpu")
+     rebuilt_tensors: list[torch.Tensor] = []
+diff --git a/cosmos_framework/utils/flags.py b/cosmos_framework/utils/flags.py
+index 05a22cf..d2918bb 100644
+--- a/cosmos_framework/utils/flags.py
++++ b/cosmos_framework/utils/flags.py
+@@ -53,6 +53,7 @@ class Device(StrEnum):
+     CUDA = "cuda"
+     CPU = "cpu"
+     META = "meta"
++    NPU = "npu"
+ 
+ 
+ DEVICE: Final[Device] = Device(os.environ.get("COSMOS_DEVICE", "cuda").lower())
+diff --git a/examples/toml/sft_config/videophy2_sft_edge.toml b/examples/toml/sft_config/videophy2_sft_edge.toml
+index 142289c..0610ace 100644
+--- a/examples/toml/sft_config/videophy2_sft_edge.toml
++++ b/examples/toml/sft_config/videophy2_sft_edge.toml
+@@ -28,7 +28,7 @@ wandb_mode   = "disabled"
+ # Edge delta vs nano: the "cosmos" adapter is Qwen3-VL-only and rejects the Edge
+ # reasoner's (cosmos3_edge) mask. flash_attention_2 is ~14% faster than sdpa with
+ # matching loss curves; set "sdpa" where flash-attn is not installed (portable fallback).
+-attn_implementation = "flash_attention_2"
++attn_implementation = "sdpa"
+ precision           = "bfloat16"                         # was [model.parallelism].precision
+ 
+ # Supplies arch/config/tokenizer AND weights: the training loader follows the
+@@ -36,7 +36,7 @@ precision           = "bfloat16"                         # was [model.parallelis
+ # load directly from the (ungated) download — no converter step needed.
+ # (VLM_SAFETENSORS_PATH remains an optional local-weights override in the launcher.)
+ [model.backbone]
+-model_name = "nvidia/Cosmos3-Edge"
++model_name = "${oc.env:PRETRAINED_MODEL_PATH}"
+ 
+ [model.ema]
+ enabled         = false
+diff --git a/examples/toml/sft_config/videophy2_sft_nano.toml b/examples/toml/sft_config/videophy2_sft_nano.toml
+index 81f4396..f756e40 100644
+--- a/examples/toml/sft_config/videophy2_sft_nano.toml
++++ b/examples/toml/sft_config/videophy2_sft_nano.toml
+@@ -22,11 +22,11 @@ name         = "videophy2_sft_nano"
+ wandb_mode   = "disabled"
+ 
+ [model]
+-attn_implementation = "cosmos"
++attn_implementation = "sdpa"
+ precision           = "bfloat16"                         # was [model.parallelism].precision
+ 
+ [model.backbone]
+-model_name = "Qwen/Qwen3-VL-8B-Instruct"
++model_name = "${oc.env:PRETRAINED_MODEL_PATH}"
+ 
+ [model.ema]
+ enabled         = false
+diff --git a/examples/toml/sft_config/videophy2_sft_super.toml b/examples/toml/sft_config/videophy2_sft_super.toml
+index 9029e24..5762457 100644
+--- a/examples/toml/sft_config/videophy2_sft_super.toml
++++ b/examples/toml/sft_config/videophy2_sft_super.toml
+@@ -29,11 +29,11 @@ name         = "videophy2_sft_super"
+ wandb_mode   = "disabled"
+ 
+ [model]
+-attn_implementation = "cosmos"
++attn_implementation = "sdpa"
+ precision           = "bfloat16"                         # was [model.parallelism].precision
+ 
+ [model.backbone]
+-model_name = "Qwen/Qwen3-VL-32B-Instruct"
++model_name = "${oc.env:PRETRAINED_MODEL_PATH}"
+ 
+ [model.ema]
+ enabled         = false
+@@ -76,7 +76,7 @@ warm_up_steps      = [5]
+ 
+ [trainer]
+ distributed_parallelism = "fsdp"
+-grad_accum_iter         = 8
++grad_accum_iter         = 1
+ logging_iter            = 1
+ max_iter                = 50
+ 
+diff --git a/examples/toml/sft_config/vision_sft_edge.toml b/examples/toml/sft_config/vision_sft_edge.toml
+index dac2e50..18415a6 100644
+--- a/examples/toml/sft_config/vision_sft_edge.toml
++++ b/examples/toml/sft_config/vision_sft_edge.toml
+@@ -28,8 +28,8 @@ data_parallel_shard_degree      = -1                     # -1 = auto from WORLD_
+ data_parallel_replicate_degree  = 1
+ 
+ [model.compile]
+-enabled                         = true                   # was [model.parallelism].use_torch_compile
+-compile_dynamic                 = true
++enabled                         = false                   # was [model.parallelism].use_torch_compile
++compile_dynamic                 = false
+ 
+ [model.activation_checkpointing]
+ mode                = "full"
+@@ -80,7 +80,7 @@ force_finite = true
+ 
+ [checkpoint]
+ keys_to_skip_loading = ["net_ema."]
+-load_path            = "${oc.env:BASE_CHECKPOINT_PATH}"
++load_path            = ""
+ save_iter            = 100
+ 
+ [dataloader_train]
+diff --git a/examples/toml/sft_config/vision_sft_nano.toml b/examples/toml/sft_config/vision_sft_nano.toml
+index d6fd8b3..4542315 100644
+--- a/examples/toml/sft_config/vision_sft_nano.toml
++++ b/examples/toml/sft_config/vision_sft_nano.toml
+@@ -28,12 +28,12 @@ data_parallel_shard_degree      = -1                     # -1 = auto from WORLD_
+ data_parallel_replicate_degree  = 1
+ 
+ [model.compile]
+-enabled                         = true                   # was [model.parallelism].use_torch_compile
+-compile_dynamic                 = true
++enabled                         = false                   # was [model.parallelism].use_torch_compile
++compile_dynamic                 = false
+ 
+ [model.activation_checkpointing]
+ mode                = "full"
+-save_ops_regex      = ["fmha"]
++save_ops_regex      =  ["attention"]
+ preserve_rng_state  = true
+ determinism_check   = "default"
+ 
+@@ -79,7 +79,7 @@ force_finite = true
+ 
+ [checkpoint]
+ keys_to_skip_loading = ["net_ema."]
+-load_path            = "${oc.env:BASE_CHECKPOINT_PATH}"
++load_path            = ""
+ save_iter            = 100
+ 
+ [dataloader_train]
+diff --git a/examples/toml/sft_config/vision_sft_super.toml b/examples/toml/sft_config/vision_sft_super.toml
+index 06a1574..df98724 100644
+--- a/examples/toml/sft_config/vision_sft_super.toml
++++ b/examples/toml/sft_config/vision_sft_super.toml
+@@ -80,7 +80,7 @@ force_finite = true
+ 
+ [checkpoint]
+ keys_to_skip_loading = ["net_ema.", "lora_"]             # LoRA tensors freshly init
+-load_path            = "${oc.env:BASE_CHECKPOINT_PATH}"
++load_path            = ""
+ save_iter            = 100
+ 
+ [dataloader_train]
+diff --git a/pyproject.toml b/pyproject.toml
+index bda9660..80e0846 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -195,6 +195,7 @@ cu128 = [
+ ]
+ cu128-train = [
+   {include-group = "cu128"},
++  {include-group = "train"},
+   "torchao==0.16.0+cu128; platform_machine == 'x86_64'", # https://github.com/pytorch/ao/issues/2919
+   "transformer-engine==2.12.0+cu128.torch210",
+   "triton==3.6.0",
