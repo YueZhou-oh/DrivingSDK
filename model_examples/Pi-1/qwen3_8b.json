@@ -1,0 +1,8 @@
+{
+  "image": 224, "patch": 16, "views": 2, "history": 6,
+  "vision_width": 384, "vision_heads": 6, "vision_layers": 6,
+  "pooled_grid": 2, "width": 512, "expert_layers": 4,
+  "horizon": 17, "action_dim": 7, "state_dim": 7,
+  "bins": 256, "video_tokens": 160, "latent_dim": 16,
+  "eos": 151645, "atoms": 101, "bound": 10.0
+}

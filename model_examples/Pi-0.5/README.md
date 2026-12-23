@@ -195,6 +195,10 @@ python src/lerobot/datasets/v30/augment_dataset_quantile_stats.py --repo-id={dat
 
 Pi-0.5 昇腾 NPU 推理优化的环境准备、补丁安装和时延测试方法，请参考 [Pi-0.5 推理优化说明](./inference/README.md)。
 
+## 相关实验
+
+[Pi-1 研究示例](../Pi-1/README.md) 提供独立的 Qwen3、多视角视觉编码、动作与视频联合训练及价值估计流程。该示例使用本目录的数据约定，可选用补丁中的 AdamW，不能直接加载 Pi-0.5 策略权重。
+
 ## 变更说明
 
 2025.11.18：首次发布。

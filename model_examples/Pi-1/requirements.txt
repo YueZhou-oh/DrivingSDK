@@ -1,0 +1,5 @@
+# Install a compatible torch / torch_npu pair first.
+transformers==4.57.3
+safetensors>=0.4.3
+diffusers==0.36.0
+pytest>=8
